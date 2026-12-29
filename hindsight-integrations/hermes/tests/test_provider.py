@@ -194,10 +194,39 @@ def test_recall_tool_queries_the_bank_and_formats_results(provider):
     instance.shutdown()
 
 
-def test_recall_sends_no_score_floor_by_default(provider):
+def test_recall_applies_default_score_floor_and_allows_explicit_disable(provider):
     instance, fake = provider({}, client=FakeClient(recall_texts=["fact one"]))
     instance.handle_tool_call("hindsight_recall", {"query": "who am I?"})
-    assert "min_scores" not in fake.recalls[0]
+    assert fake.recalls[0]["min_scores"] == {"reranker": 0.25}
+    instance.shutdown()
+
+    disabled, fake_disabled = provider({"recall_min_scores": {}}, client=FakeClient(recall_texts=["fact one"]))
+    disabled.handle_tool_call("hindsight_recall", {"query": "who am I?"})
+    assert "min_scores" not in fake_disabled.recalls[0]
+    disabled.shutdown()
+
+
+def test_default_auto_recall_excludes_builtin_memory_while_tool_recall_keeps_it_searchable(provider):
+    """Auto-recall excludes builtin-memory by default so MEMORY.md/USER.md entries do not repeat
+    in <memory-context>, while explicit hindsight_recall tool calls still search archived entries."""
+    instance, fake = provider({"recall_sync": True}, client=FakeClient(recall_texts=["fact one"]))
+    instance.prefetch("what do you know?")
+    instance.handle_tool_call("hindsight_recall", {"query": "what did I archive?"})
+
+    auto_call, tool_call = fake.recalls[0], fake.recalls[1]
+    assert auto_call["tag_groups"] == [{"not": {"tags": ["builtin-memory"], "match": "any_strict"}}]
+    assert auto_call["max_tokens"] == 1536
+    assert auto_call["min_scores"] == {"reranker": 0.25}
+    assert "tag_groups" not in tool_call
+    instance.shutdown()
+
+
+def test_default_auto_recall_filters_results_below_default_min_scores(provider):
+    results = [("strong match", {"reranker": 0.6}), ("weak noise", {"reranker": 0.1})]
+    instance, _ = provider({"recall_sync": True}, client=FakeClient(recall_texts=results))
+    block = instance.prefetch("something")
+    assert "strong match" in block
+    assert "weak noise" not in block
     instance.shutdown()
 
 
@@ -919,8 +948,11 @@ def test_recall_exclude_tags_combine_with_recall_tags(provider):
 def test_empty_recall_exclude_tags_leave_the_request_unchanged(provider):
     instance, fake = provider({"recall_tags": "team", "recall_exclude_tags": ""})
     instance.handle_tool_call("hindsight_recall", {"query": "q"})
-    assert fake.recalls[0]["tags"] == ["team"]
-    assert "tag_groups" not in fake.recalls[0]
+    instance._do_recall("q")
+    assert len(fake.recalls) == 2
+    for call in fake.recalls:
+        assert call["tags"] == ["team"]
+        assert "tag_groups" not in call
 
 
 def test_recall_tags_accept_the_documented_comma_separated_form(provider):
@@ -941,7 +973,7 @@ def test_a_mistyped_number_in_config_falls_back_to_its_default(provider):
         }
     )
     assert instance._retain_every_n_turns == 1
-    assert instance._recall_max_tokens == 4096
+    assert instance._recall_max_tokens == 1536
     assert instance._recall_max_input_chars == 800
     assert instance._prefetch_retain_drain_timeout == 10.0
 

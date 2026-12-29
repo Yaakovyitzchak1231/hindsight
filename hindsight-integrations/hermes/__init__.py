@@ -110,6 +110,10 @@ _EXTRA_BANK_COOLDOWN = 300.0
 # Cap on a recall or page tool call, which the reply waits on: a hung server costs seconds, not
 # the full `timeout` (#6939). Reflect keeps `timeout`: one legitimately runs ~1 min on a big bank.
 _TOOL_TIMEOUT = 30.0
+_DEFAULT_RECALL_MAX_TOKENS = 1536
+_DEFAULT_RECALL_MAX_TOKENS_MODE = "split"
+_DEFAULT_RECALL_MIN_SCORES: dict[str, float] = {"reranker": 0.25}
+_DEFAULT_AUTO_RECALL_EXCLUDE_TAGS: tuple[str, ...] = ("builtin-memory",)
 _RETAIN_CONTEXT_DEFAULT = "conversation between Hermes Agent and the User"
 # Added after every retain context, a custom one included. Without it, a reply that repeats a
 # fetched article or video in its author's first person ("I tested...") is stored as the
@@ -2400,6 +2404,9 @@ class HindsightMemoryProvider(MemoryProvider):
         # Documented as comma-separated; the client wants a list (a raw string is a 422).
         self._recall_tags = self._tag_setting(cfg.get("recall_tags")) or None
         self._recall_tags_match = cfg.get("recall_tags_match", "any")
+        self._recall_exclude_tags_configured = (
+            "recall_exclude_tags" in cfg and cfg.get("recall_exclude_tags") is not None
+        )
         self._recall_exclude_tags = self._tag_setting(cfg.get("recall_exclude_tags")) or None
         # Reflect's own scope, opt-in: reflect searched the whole bank before recall_tags existed,
         # so inheriting them would quietly narrow it for every install that sets them (#5170).
@@ -2411,8 +2418,12 @@ class HindsightMemoryProvider(MemoryProvider):
         cron_skip = getattr(self, "_agent_context", "primary") == "cron" and not cfg.get("recall_cron", False)
         self._auto_recall = cfg.get("auto_recall", True) and not cron_skip
         self._recall_sync = bool(cfg.get("recall_sync", False))
-        self._recall_max_tokens = _parse_int_setting(cfg.get("recall_max_tokens"), 4096)
-        self._recall_split_tokens = cfg.get("recall_max_tokens_mode") == "split"
+        self._recall_max_tokens = _parse_int_setting(cfg.get("recall_max_tokens"), _DEFAULT_RECALL_MAX_TOKENS)
+        mode = cfg.get("recall_max_tokens_mode")
+        resolved_mode = (
+            mode.strip().lower() if isinstance(mode, str) and mode.strip() else _DEFAULT_RECALL_MAX_TOKENS_MODE
+        )
+        self._recall_split_tokens = resolved_mode == "split"
         self._recall_max_input_chars = _parse_int_setting(cfg.get("recall_max_input_chars"), 800)
         self._recall_query_strip_patterns = _compile_line_patterns(cfg.get("recall_query_strip_patterns"))
         self._session_context_refs = _parse_session_context(cfg.get("session_context"))
@@ -2430,7 +2441,10 @@ class HindsightMemoryProvider(MemoryProvider):
             self._recall_types = [t.strip() for t in configured_types.split(",") if t.strip()]
         else:
             self._recall_types = list([] if configured_types is None else configured_types) or ["observation"]
-        self._recall_min_scores = _normalize_min_scores(cfg.get("recall_min_scores"))
+        if "recall_min_scores" not in cfg or cfg.get("recall_min_scores") is None:
+            self._recall_min_scores = dict(_DEFAULT_RECALL_MIN_SCORES)
+        else:
+            self._recall_min_scores = _normalize_min_scores(cfg.get("recall_min_scores"))
         self._recall_prompt_preamble = cfg.get("recall_prompt_preamble", "")
         self._recall_indicator = bool(cfg.get("recall_indicator", True))
 
@@ -2585,7 +2599,7 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Prefetch: skipped (%s)", why)
         return why is not None
 
-    def _recall(self, query: str, timeout: float | None = None) -> list:
+    def _recall(self, query: str, timeout: float | None = None, *, auto_recall: bool = False) -> list:
         """Semantic recall across the write set (primary bank first, then
         mirrors/additional banks), then any recall-only banks. A result whose text an
         earlier bank already returned is dropped.
@@ -2610,11 +2624,14 @@ class HindsightMemoryProvider(MemoryProvider):
         if self._recall_split_tokens:
             max_tokens = max(1, max_tokens // len(bank_ids))
         kwargs: dict = {"query": query, "budget": self._budget, "max_tokens": max_tokens}
-        if self._recall_exclude_tags:
+        exclude_tags = self._recall_exclude_tags
+        if auto_recall and not getattr(self, "_recall_exclude_tags_configured", False):
+            exclude_tags = list(_DEFAULT_AUTO_RECALL_EXCLUDE_TAGS)
+        if exclude_tags:
             # The server takes tags or tag_groups, not both, and ANDs top-level groups: the include
             # filter moves into the groups. any_strict in the NOT skips only memories that carry an
             # excluded tag, so untagged history stays recallable (#5375).
-            groups: list = [{"not": {"tags": self._recall_exclude_tags, "match": "any_strict"}}]
+            groups: list = [{"not": {"tags": exclude_tags, "match": "any_strict"}}]
             if self._recall_tags:
                 groups.insert(0, {"tags": self._recall_tags, "match": self._recall_tags_match})
             kwargs["tag_groups"] = groups
@@ -2698,7 +2715,7 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug(
                 "Recall: calling recall (bank=%s, query_len=%d, budget=%s)", self._bank_id, len(query), self._budget
             )
-            results = self._recall(query)
+            results = self._recall(query, auto_recall=True)
             logger.debug("Recall: returned %d results", len(results))
             tz = _hermes_now().tzinfo
             return "\n".join(f"- {_format_memory(r, tz)}" for r in results if r.text), len(results)
