@@ -94,6 +94,7 @@ class ToolResultPresenter:
         self._id_by_alias: dict[str, str] = {}
         self._counters: dict[str, int] = {}
         self._shown: set[tuple[str, str, bool]] = set()
+        self._shown_chunk_texts: dict[str, str] = {}
         self._seen_uuids: set[str] = set()
 
     def see(self, text: str) -> None:
@@ -194,12 +195,42 @@ class ToolResultPresenter:
                 if items or key not in shown:
                     out[key] = items
             elif key == "chunks" and isinstance(value, dict):
-                out[key] = {self.alias(str(cid), "c"): self._present_chunk(chunk) for cid, chunk in value.items()}
+                chunks: dict[str, Any] = {}
+                for cid, chunk in value.items():
+                    cid_str = str(cid)
+                    alias = self.alias(cid_str, "c")
+                    if ("chunks", cid_str, True) in self._shown:
+                        shown.setdefault(key, []).append(alias)
+                        continue
+                    if isinstance(chunk, dict) and chunk.get("truncated"):
+                        raw_text = self._chunk_text(chunk)
+                        prev_text = self._shown_chunk_texts.get(cid_str)
+                        if prev_text is not None and prev_text.startswith(raw_text):
+                            shown.setdefault(key, []).append(alias)
+                            continue
+                        if prev_text is None or len(raw_text) >= len(prev_text):
+                            self._shown_chunk_texts[cid_str] = raw_text
+                    else:
+                        self._shown.add(("chunks", cid_str, True))
+                        self._shown_chunk_texts.pop(cid_str, None)
+                    chunks[alias] = self._present_chunk(chunk)
+                if chunks or key not in shown:
+                    out[key] = chunks
             elif key == "source_facts" and isinstance(value, dict):
-                out[key] = {
-                    self.alias(str(fid), "f"): self._present_item(fact, "memories", self.alias(str(fid), "f"))
-                    for fid, fact in value.items()
-                }
+                source_facts: dict[str, Any] = {}
+                for fid, fact in value.items():
+                    fid_str = str(fid)
+                    alias = self.alias(fid_str, "f")
+                    seen_key = ("memories", fid_str, "content" in fact if isinstance(fact, dict) else False)
+                    if seen_key in self._shown:
+                        shown.setdefault(key, []).append(alias)
+                        continue
+                    self._shown.add(seen_key)
+                    source_facts[alias] = (
+                        self._present_item(fact, "memories", alias) if isinstance(fact, dict) else fact
+                    )
+                if source_facts or key not in shown:
+                    out[key] = source_facts
             elif key == "results" and isinstance(value, list):
                 # expand's answer: the memory under the alias the model used for it (#7257).
                 out[key] = [self._present_expansion(r) if isinstance(r, dict) else r for r in value]
@@ -249,6 +280,14 @@ class ToolResultPresenter:
             if "id" in chunk:
                 out["chunk"]["id"] = self.alias(str(chunk["id"]), "c")
         return out
+
+    @staticmethod
+    def _chunk_text(chunk: dict[str, Any]) -> str:
+        text = chunk.get("chunk_text")
+        if isinstance(text, str):
+            return text
+        text = chunk.get("text")
+        return text if isinstance(text, str) else ""
 
     def _present_chunk(self, chunk: Any) -> Any:
         if not isinstance(chunk, dict):
