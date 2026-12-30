@@ -23440,7 +23440,7 @@ class MemoryEngine(MemoryEngineInterface):
 
     async def _models_with_retracted_grounding(
         self,
-        conn,
+        conn: DatabaseConnection,
         bank_id: str,
         rows: Sequence[Any],
         *,
@@ -23490,7 +23490,7 @@ class MemoryEngine(MemoryEngineInterface):
 
     async def compute_mental_models_need_refresh(
         self,
-        conn,
+        conn: DatabaseConnection,
         bank_id: str,
         rows: Sequence[Any],
         *,
