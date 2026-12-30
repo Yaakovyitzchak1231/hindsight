@@ -31,70 +31,71 @@ _FINAL_PROMPT_CONTEXT_FRACTION = 0.8
 _DEFAULT_ROLE = "You are a reflection agent that answers questions by reasoning over retrieved memories."
 _DEFAULT_FINAL_ROLE = "You are a thoughtful assistant that synthesizes answers from retrieved memories."
 
-#: Deterministic character cap for caller-supplied ``context`` in reflect prompts
-#: (``round_query``, ``build_system_prompt_for_tools``, and ``_bank_identity_section``).
-#: Large enough to keep the front of a session watcher's context (``MY LATEST STEP``,
-#: ``MY REQUEST``, and ``THE FILE MY REQUEST POINTS TO``) intact while bounding prompt growth.
-REFLECT_CONTEXT_MAX_CHARS = 12_000
+#: Deterministic character cap for the ``ALREADY TOLD ME`` prior-thought section in
+#: caller-supplied reflect ``context`` (``round_query``, ``build_system_prompt_for_tools``,
+#: and ``_bank_identity_section``). Bounding only the prior-thought section keeps named
+#: request files (up to ``watch.REQUEST_FILES_CAP`` = 24,000 chars) and current work
+#: (``WHAT I DID SINCE THE LAST CHECK``) intact instead of slicing the assembled context
+#: at a fixed offset.
+ALREADY_TOLD_CONTEXT_MAX_CHARS = 3_000
 _ALREADY_TOLD_HEADER = "ALREADY TOLD ME:\n"
 _ALREADY_TOLD_SECTION_MARKER = "\n\nALREADY TOLD ME:\n"
 _SET_ASIDE_SECTION_MARKER = "\n\nI SET THESE ASIDE"
 
 
-def cap_reflect_context(context: str, max_chars: int = REFLECT_CONTEXT_MAX_CHARS) -> str:
-    """Cap caller-supplied reflect ``context`` deterministically to ``max_chars``.
+def cap_reflect_context(context: str, max_already_told_chars: int = ALREADY_TOLD_CONTEXT_MAX_CHARS) -> str:
+    """Bound the ``ALREADY TOLD ME`` section in caller-supplied reflect ``context``.
 
-    When ``context`` exceeds ``max_chars``, any ``ALREADY TOLD ME`` section is trimmed
-    first (keeping the newest lines that fit, or dropping the section if the remaining
-    sections already fill the budget) so front sections such as ``MY LATEST STEP``,
-    ``MY REQUEST``, and ``THE FILE MY REQUEST POINTS TO`` stay intact. If the result
-    still exceeds ``max_chars``, it is truncated from the tail.
+    Only the ``ALREADY TOLD ME`` prior-thought body is trimmed (keeping the newest lines
+    that fit within ``max_already_told_chars``) so sections such as ``MY LATEST STEP``,
+    ``MY REQUEST``, ``THE FILE MY REQUEST POINTS TO`` (up to 24,000 chars of named files),
+    ``WHAT I DID SINCE THE LAST CHECK``, and ``I SET THESE ASIDE`` are never truncated.
     """
-    if len(context) <= max_chars:
-        return context
-
-    trimmed = context
     start = -1
     header = ""
-    if trimmed.startswith(_ALREADY_TOLD_HEADER):
+    if context.startswith(_ALREADY_TOLD_HEADER):
         start = 0
         header = _ALREADY_TOLD_HEADER
     else:
-        idx = trimmed.find(_ALREADY_TOLD_SECTION_MARKER)
+        idx = context.find(_ALREADY_TOLD_SECTION_MARKER)
         if idx != -1:
             start = idx
             header = _ALREADY_TOLD_SECTION_MARKER
 
-    if start != -1:
-        body_start = start + len(header)
-        end = trimmed.find(_SET_ASIDE_SECTION_MARKER, body_start)
-        if end == -1:
-            end = len(trimmed)
-        before = trimmed[:start]
-        after = trimmed[end:]
-        remaining = max_chars - len(before) - len(after)
-        if remaining <= len(header):
-            trimmed = before + after
-        else:
-            body_budget = remaining - len(header)
-            lines = trimmed[body_start:end].splitlines()
-            kept: list[str] = []
-            used = 0
-            for line in reversed(lines):
-                sep = 1 if kept else 0
-                if used + sep + len(line) > body_budget:
-                    break
-                kept.append(line)
-                used += sep + len(line)
-            if kept:
-                kept.reverse()
-                trimmed = before + header + "\n".join(kept) + after
-            else:
-                trimmed = before + after
+    if start == -1:
+        return context
 
-    if len(trimmed) > max_chars:
-        return trimmed[:max_chars]
-    return trimmed
+    body_start = start + len(header)
+    end = context.find(_SET_ASIDE_SECTION_MARKER, body_start)
+    if end == -1:
+        end = len(context)
+
+    body = context[body_start:end]
+    if len(body) <= max_already_told_chars:
+        return context
+
+    before = context[:start]
+    after = context[end:]
+    if max_already_told_chars <= 0:
+        return before + (after.lstrip("\n") if not before else after)
+
+    lines = body.splitlines()
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        sep = 1 if kept else 0
+        if used + sep + len(line) > max_already_told_chars:
+            if not kept:
+                kept.append(line[:max_already_told_chars])
+            break
+        kept.append(line)
+        used += sep + len(line)
+
+    if not kept:
+        return before + (after.lstrip("\n") if not before else after)
+
+    kept.reverse()
+    return before + header + "\n".join(kept) + after
 
 
 def _current_datetime(tz: tzinfo = timezone.utc) -> str:

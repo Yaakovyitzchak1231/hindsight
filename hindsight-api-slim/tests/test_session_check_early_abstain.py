@@ -1,11 +1,16 @@
 """Unit tests for SessionService._check passing sent_memories/stuck and tracing early same_memories abstention."""
 
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
+from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.response_models import ReflectResult, TokenUsage, ToolCallTrace
 from hindsight_api.engine.sessions import watch as W
 from hindsight_api.engine.sessions.models import MomentRecord, ThoughtLog
@@ -14,46 +19,48 @@ from hindsight_api.models import RequestContext
 
 
 class _FakeConn:
-    def __init__(self, watch_state: W.WatchState):
+    def __init__(self, watch_state: W.WatchState) -> None:
         self.watch_state = watch_state
-        self.executed: list[tuple[str, tuple]] = []
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
 
     @asynccontextmanager
-    async def transaction(self):
+    async def transaction(self) -> AsyncIterator[None]:
         yield
 
-    async def fetchrow(self, sql, *args):
+    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any]:
         return {"watch_state": self.watch_state.model_dump(mode="json"), "thought_count": 1}
 
-    async def execute(self, sql, *args):
+    async def execute(self, sql: str, *args: Any) -> None:
         self.executed.append((sql, args))
 
-    def parse_json(self, val):
+    def parse_json(self, val: Any) -> Any:
         return val
 
 
 class _FakeEngine:
-    def __init__(self, conn: _FakeConn, reflect_result: ReflectResult):
+    def __init__(self, conn: _FakeConn, reflect_result: ReflectResult) -> None:
         self._conn = conn
-        self.reflect_calls: list[dict] = []
+        self.reflect_calls: list[dict[str, Any]] = []
         self._reflect_result = reflect_result
 
-    async def _get_backend(self):
+    async def _get_backend(self) -> _FakeEngine:
         return self
 
-    async def acquire(self):
+    async def acquire(self) -> _FakeConn:
         return self._conn
 
-    async def release(self, _conn):
+    async def release(self, _conn: _FakeConn) -> None:
         pass
 
-    async def reflect_async(self, **kwargs):
+    async def reflect_async(self, **kwargs: Any) -> ReflectResult:
         self.reflect_calls.append(kwargs)
         return self._reflect_result
 
 
 @pytest.mark.asyncio
-async def test_session_check_passes_sent_memories_and_records_early_same_memories_abstain(monkeypatch):
+async def test_session_check_passes_sent_memories_and_records_early_same_memories_abstain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """SessionService._check passes state.sent_memories and stuck into reflect_async, and records
     an explicit repeat_reason='same_memories' + early_abstain trace step when reflect abstains early."""
     import hindsight_api.engine.sessions.service as svc_mod
@@ -95,7 +102,7 @@ async def test_session_check_passes_sent_memories_and_records_early_same_memorie
         llm_trace=[],
     )
     engine = _FakeEngine(conn, reflect_result)
-    service = SessionService(engine)  # type: ignore[arg-type]
+    service = SessionService(cast(MemoryEngine, engine))
 
     monkeypatch.setattr(svc_mod, "_thoughts_numbered", AsyncMock(return_value=[]))
     monkeypatch.setattr(svc_mod, "_recent_thoughts", AsyncMock(return_value=[]))
@@ -103,7 +110,13 @@ async def test_session_check_passes_sent_memories_and_records_early_same_memorie
 
     recorded: list[MomentRecord] = []
 
-    async def _fake_record(_conn, _bank_id, _session_id, records, _note):
+    async def _fake_record(
+        _conn: Any,
+        _bank_id: str,
+        _session_id: str,
+        records: list[MomentRecord],
+        _note: Any,
+    ) -> None:
         recorded.extend(records)
 
     monkeypatch.setattr(service, "_record", _fake_record)
@@ -135,7 +148,12 @@ async def test_session_check_passes_sent_memories_and_records_early_same_memorie
         ("work", 'agent called Edit: {"file_path": "pay/rounding.py"}', False),
     ],
 )
-async def test_session_check_computes_stuck_before_reflect_async(monkeypatch, trigger, text, expected_stuck):
+async def test_session_check_computes_stuck_before_reflect_async(
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: W.Trigger,
+    text: str,
+    expected_stuck: bool,
+) -> None:
     import hindsight_api.engine.sessions.service as svc_mod
 
     state = W.WatchState(goal="Fix rounding", sent_memories=["m1"])
@@ -157,7 +175,7 @@ async def test_session_check_computes_stuck_before_reflect_async(monkeypatch, tr
         llm_trace=[],
     )
     engine = _FakeEngine(conn, reflect_result)
-    service = SessionService(engine)  # type: ignore[arg-type]
+    service = SessionService(cast(MemoryEngine, engine))
 
     monkeypatch.setattr(svc_mod, "_thoughts_numbered", AsyncMock(return_value=[]))
     monkeypatch.setattr(svc_mod, "_recent_thoughts", AsyncMock(return_value=[]))

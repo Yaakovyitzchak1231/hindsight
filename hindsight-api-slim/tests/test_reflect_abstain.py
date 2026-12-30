@@ -276,22 +276,29 @@ async def test_new_memory_id_or_empty_retrieval_does_not_early_abstain():
 
 
 @pytest.mark.asyncio
-async def test_round_query_caps_context_preserving_front_sections():
-    """round_query receives a deterministically capped context that preserves MY LATEST STEP,
-    MY REQUEST, and THE FILE MY REQUEST POINTS TO while trimming ALREADY TOLD ME."""
-    from hindsight_api.engine.reflect.prompts import REFLECT_CONTEXT_MAX_CHARS, ROUND_SEARCH_QUERY_SYSTEM_PROMPT
+async def test_round_query_caps_already_told_me_while_preserving_files_and_work() -> None:
+    """round_query bounds ALREADY TOLD ME to ALREADY_TOLD_CONTEXT_MAX_CHARS while preserving
+    MY LATEST STEP, MY REQUEST, large named files in THE FILE MY REQUEST POINTS TO, and
+    WHAT I DID SINCE THE LAST CHECK."""
+    from hindsight_api.engine.reflect.prompts import ALREADY_TOLD_CONTEXT_MAX_CHARS, ROUND_SEARCH_QUERY_SYSTEM_PROMPT
+    from hindsight_api.engine.sessions import watch as W
 
     latest_step = 'MY LATEST STEP:\nagent called Edit: {"file_path": "pay/rounding.py"}'
-    my_request = "MY REQUEST:\nFix half-cent rounding in pay/rounding.py."
+    my_request = "MY REQUEST:\nFix half-cent rounding in pay/rounding.py per /jobs/JOB.md and /jobs/RUNBOOK.md."
+    file_one = "/jobs/JOB.md:\n" + ("A" * 7_950) + "\nEND_FILE_ONE"
+    file_two = "/jobs/RUNBOOK.md:\n" + ("B" * 7_950) + "\nEND_FILE_TWO"
     request_file = (
         "THE FILE MY REQUEST POINTS TO (its rules are part of my request and are current: where memory "
-        "says otherwise, the file wins and memory is out of date):\n/jobs/JOB.md:\n" + ("Rule text. " * 200)
+        f"says otherwise, the file wins and memory is out of date):\n{file_one}{W.REQUEST_FILE_SEP}{file_two}"
+    )
+    work_section = (
+        "WHAT I DID SINCE THE LAST CHECK:\n"
+        'agent called Edit: {"file_path": "pay/rounding.py", "new_string": "ROUND_HALF_DOWN"}'
     )
     already_told = "ALREADY TOLD ME:\n" + "\n".join(
         f"Prior #{i:03d}: " + ("long prior thought " * 15) for i in range(80)
     )
-    huge_context = "\n\n".join([latest_step, my_request, request_file, already_told])
-    assert len(huge_context) > REFLECT_CONTEXT_MAX_CHARS
+    huge_context = "\n\n".join([latest_step, my_request, request_file, work_section, already_told])
 
     provider = _ScriptedProvider([_done("ok")])
     await _reflect(provider, context=huge_context)
@@ -301,9 +308,12 @@ async def test_round_query_caps_context_preserving_front_sections():
     ]
     assert len(round_query_prompts) == 1
     sent_context = round_query_prompts[0].split("\n\n## Context\n", 1)[1]
-    assert len(sent_context) <= REFLECT_CONTEXT_MAX_CHARS
     assert latest_step in sent_context
     assert my_request in sent_context
-    assert request_file in sent_context
+    assert "END_FILE_ONE" in sent_context
+    assert "END_FILE_TWO" in sent_context
+    assert work_section in sent_context
     assert "Prior #000:" not in sent_context
     assert "Prior #079:" in sent_context
+    trimmed_body = sent_context.split("\n\nALREADY TOLD ME:\n", 1)[1]
+    assert len(trimmed_body) <= ALREADY_TOLD_CONTEXT_MAX_CHARS
