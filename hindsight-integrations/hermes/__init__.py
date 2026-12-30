@@ -2764,14 +2764,19 @@ class HindsightMemoryProvider(MemoryProvider):
         if not self._auto_retain and not self._thoughts:
             return None
         if self._session_link is None:
+            metadata: Dict[str, str] = {"harness": "hermes"}
+            if self._retain_source:
+                metadata["source"] = self._retain_source
+            metadata.update({name: value for name in _METADATA_ATTRS if (value := getattr(self, f"_{name}"))})
+            merged_tags = _normalize_string_list(list(self._retain_tags) + self._lineage_tags(self._document_id))
             options = SessionOptions(
                 document_id=self._document_id,
                 thoughts=self._thoughts,
                 document=self._auto_retain,
-                metadata={"harness": "hermes", "session_id": self._session_id},
+                metadata=metadata,
                 context=self._retain_context,
                 strategy=self._retain_strategy or None,
-                tags=self._tags or None,
+                tags=merged_tags or None,
                 observation_scopes=self._observation_scopes or None,
             )
             self._session_link = SessionLink(
@@ -3005,6 +3010,17 @@ class HindsightMemoryProvider(MemoryProvider):
             lambda client: client.aretain_batch(**kwargs), repeatable="operation_id" in kwargs
         )
 
+    def _lineage_tags(self, document_id: str) -> list[str]:
+        # A session named as its own parent (in-place compaction) is no lineage; tagging it
+        # would flip the document's tag set and re-consolidate it from scratch.
+        parent = self._parent_session_id if self._parent_session_id != self._session_id else ""
+        lineage: tuple[tuple[str, str], ...] = (("session", self._session_id), ("parent", parent))
+        if document_id and document_id == self._kanban_document_id():
+            # Every run on the task appends here under a new session: a per-session tag would
+            # change the document's tags each run and re-consolidate all of it. The task's is stable.
+            lineage = (("kanban", self._kanban_task()),)
+        return [f"{kind}:{sid}" for kind, sid in lineage if sid]
+
     def _make_turn_retain_job(
         self,
         turns: list[str],
@@ -3026,21 +3042,13 @@ class HindsightMemoryProvider(MemoryProvider):
             # An append sets the document's metadata on every memory the session already has, so a
             # value that changes per call would rewrite all of them on each turn (#6241).
             metadata = {k: v for k, v in metadata.items() if k not in _PER_CALL_METADATA}
-        # A session named as its own parent (in-place compaction) is no lineage; tagging it
-        # would flip the document's tag set and re-consolidate it from scratch.
-        parent = self._parent_session_id if self._parent_session_id != self._session_id else ""
-        lineage = (("session", self._session_id), ("parent", parent))
-        if document_id == self._kanban_document_id():
-            # Every run on the task appends here under a new session: a per-session tag would
-            # change the document's tags each run and re-consolidate all of it. The task's is stable.
-            lineage = (("kanban", self._kanban_task()),)
         bank_ids = list(self._write_bank_ids if bank_ids is None else bank_ids)
         return _PendingRetain(
             item=self._build_retain_kwargs(
                 content,
                 context=_with_relayed_note(self._retain_context),
                 metadata=metadata,
-                tags=[f"{kind}:{sid}" for kind, sid in lineage if sid] or None,
+                tags=self._lineage_tags(document_id) or None,
                 occurred_at=_event_timestamp(),
                 update_mode=update_mode,
             ),
