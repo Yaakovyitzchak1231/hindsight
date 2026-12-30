@@ -925,69 +925,111 @@ class MaintenanceLoop:
         tenant_by_schema = {t.schema: t for t in tenants}
         default_schema = get_config().database_schema
 
+        from .memory_engine import _mental_model_based_on_select_expr
+
         submitted = 0
         skipped_unknown = 0
         skipped_fresh = 0
         skipped_in_flight = 0
         skipped_paused = 0
+
+        # Group due items by (schema, bank_id) so each bank acquires one connection
+        # and evaluates forward staleness + retracted grounding in one batched pass
+        # instead of acquiring a connection and running up to 5 queries per model.
+        grouped: dict[tuple[str, str], list[_DueScheduledRefresh]] = {}
         for item in due:
             if self._stop.is_set():
                 break
-            row = item.row
-            schema = row["schema_name"]
-            bank_id = row["bank_id"]
-            mm_id = row["mental_model_id"]
+            schema = item.row["schema_name"]
             tenant = tenant_by_schema.get(schema)
             if tenant is None and schema != default_schema:
                 skipped_unknown += 1
                 continue
+            grouped.setdefault((schema, item.row["bank_id"]), []).append(item)
+
+        for (schema, bank_id), bank_items in grouped.items():
+            if self._stop.is_set():
+                break
+            tenant = tenant_by_schema.get(schema)
             tenant_id = tenant.tenant_id if tenant else None
             token = _current_schema.set(schema)
             try:
                 context = RequestContext(internal=True, tenant_id=tenant_id)
+                non_full_items = [item for item in bank_items if not item.full]
+                existing_ids: set[str] = set()
+                stale_by_id: dict[str, bool] = {}
+                batch_check_failed = False
+
                 # Skip if nothing in the model's scope changed since its last
                 # refresh — a scheduled refresh must not regenerate identical
-                # content. compute_mental_model_is_stale needs the model's tags +
-                # trigger, which the discovery routine doesn't return, so re-read
-                # the row under the bank's schema context. A full refresh skips this
-                # gate (its own was applied above — see the docstring).
-                if not item.full:
-                    async with acquire_with_retry(engine._backend, max_retries=1) as conn:
-                        mm_row = await conn.fetchrow(
-                            f"SELECT id, tags, trigger, last_refreshed_at, last_memory_seen_at "
-                            f"FROM {fq_table('mental_models')} "
-                            "WHERE bank_id = $1 AND id = $2",
-                            bank_id,
-                            mm_id,
+                # content. compute_mental_models_need_refresh needs each model's
+                # tags, trigger, and grounding citations, which the discovery
+                # routine doesn't return, so re-read all due non-full rows for
+                # this bank in one query under the bank's schema context. Full
+                # refreshes skip this gate (their own was applied above).
+                if non_full_items:
+                    try:
+                        async with acquire_with_retry(engine._backend, max_retries=1) as conn:
+                            based_on_expr = _mental_model_based_on_select_expr(conn)
+                            mm_ids = [item.row["mental_model_id"] for item in non_full_items]
+                            mm_rows: list[Any] = []
+                            # Chunk at 1,000 IDs to stay under Oracle's IN-list expression limit
+                            # while keeping normal banks (<= 1,000 due models) to a single query.
+                            for start in range(0, len(mm_ids), 1000):
+                                chunk = mm_ids[start : start + 1000]
+                                mm_rows.extend(
+                                    await conn.fetch(
+                                        f"SELECT id, tags, trigger, last_refreshed_at, last_memory_seen_at, {based_on_expr} "
+                                        f"FROM {fq_table('mental_models')} "
+                                        "WHERE bank_id = $1 AND id = ANY($2::varchar[])",
+                                        bank_id,
+                                        chunk,
+                                    )
+                                )
+                            existing_ids = {str(r["id"]) for r in mm_rows}
+                            stale_by_id = await engine.compute_mental_models_need_refresh(conn, bank_id, mm_rows)
+                    except Exception as e:
+                        batch_check_failed = True
+                        logger.warning(
+                            f"Scheduled mental model staleness check failed for bank {bank_id} in {schema}: {e}"
                         )
-                        if mm_row is None:
+
+                for item in bank_items:
+                    if self._stop.is_set():
+                        break
+                    mm_id = item.row["mental_model_id"]
+                    if not item.full:
+                        if batch_check_failed:
                             continue
-                        is_stale = await engine.compute_mental_model_is_stale(conn, bank_id, mm_row)
-                    if not is_stale:
-                        skipped_fresh += 1
-                        continue
-                # skip_if_in_flight makes the enqueue itself idempotent. The discovery
-                # routine already excludes models with a pending/processing refresh,
-                # but that exclusion is a *read*: this loop runs in every process, so
-                # every process saw the same "nothing in flight" snapshot and inserted
-                # its own operation — one queued wave per process (#3210). The insert
-                # now carries the check, so a second one is never created.
-                result = await engine.submit_async_refresh_mental_model(
-                    bank_id=bank_id,
-                    mental_model_id=mm_id,
-                    request_context=context,
-                    skip_if_in_flight=True,
-                    automatic=True,
-                    mode="full" if item.full else None,
-                )
-                if result.get("paused"):
-                    skipped_paused += 1
-                elif result.get("deduplicated"):
-                    skipped_in_flight += 1
-                else:
-                    submitted += 1
-            except Exception as e:
-                logger.warning(f"Scheduled mental model refresh failed for {mm_id} in {schema}: {e}")
+                        mm_id_str = str(mm_id)
+                        if mm_id_str not in existing_ids:
+                            continue
+                        if not stale_by_id.get(mm_id_str, False):
+                            skipped_fresh += 1
+                            continue
+                    try:
+                        # skip_if_in_flight makes the enqueue itself idempotent. The discovery
+                        # routine already excludes models with a pending/processing refresh,
+                        # but that exclusion is a *read*: this loop runs in every process, so
+                        # every process saw the same "nothing in flight" snapshot and inserted
+                        # its own operation — one queued wave per process (#3210). The insert
+                        # now carries the check, so a second one is never created.
+                        result = await engine.submit_async_refresh_mental_model(
+                            bank_id=bank_id,
+                            mental_model_id=mm_id,
+                            request_context=context,
+                            skip_if_in_flight=True,
+                            automatic=True,
+                            mode="full" if item.full else None,
+                        )
+                        if result.get("paused"):
+                            skipped_paused += 1
+                        elif result.get("deduplicated"):
+                            skipped_in_flight += 1
+                        else:
+                            submitted += 1
+                    except Exception as e:
+                        logger.warning(f"Scheduled mental model refresh failed for {mm_id} in {schema}: {e}")
             finally:
                 _current_schema.reset(token)
 

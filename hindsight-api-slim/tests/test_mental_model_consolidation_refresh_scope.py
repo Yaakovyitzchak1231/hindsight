@@ -159,13 +159,13 @@ async def test_null_tag_groups_model_not_a_candidate_for_untagged_run(
         await _insert_fact(conn, bank)
 
     checked: list[str] = []
-    real_is_stale = memory.compute_mental_model_is_stale
+    real_are_stale = memory.compute_mental_models_are_stale
 
-    async def _spy(conn: Any, bank_id: str, row: Any) -> bool:
-        checked.append(row["id"])
-        return await real_is_stale(conn, bank_id, row)
+    async def _spy(conn: Any, bank_id: str, scopes: dict[str, Any], *, watermark: Any = None) -> dict[str, bool]:
+        checked.extend(scopes.keys())
+        return await real_are_stale(conn, bank_id, scopes, watermark=watermark)
 
-    monkeypatch.setattr(memory, "compute_mental_model_is_stale", _spy)
+    monkeypatch.setattr(memory, "compute_mental_models_are_stale", _spy)
     _patch_submit(memory, monkeypatch)
     await _trigger_mental_model_refreshes(
         memory_engine=memory, bank_id=bank, request_context=request_context, consolidated_tags=None

@@ -2519,6 +2519,55 @@ def _mental_model_stale_scope_from_row(mm_row: Any, *, key: str) -> "MemoryScope
     )
 
 
+#: Safe batch size when querying ``live_memory_ids`` across all mental models in a bank,
+#: keeping bind arrays well below driver / Oracle parameter limits.
+_LIVE_MEMORY_IDS_BATCH_SIZE = 10_000
+
+
+def _mental_model_based_on_select_expr(conn: Any) -> str:
+    """SQL projection for a mental model's grounding citations.
+
+    PostgreSQL projects only ``reflect_response->'based_on'`` as ``based_on`` to avoid
+    transferring full ``reflect_response`` blobs (traces, tool outputs). Oracle's SQL
+    rewriter does not translate ``->`` for JSON sub-objects on CLOB columns, so Oracle
+    selects ``reflect_response`` and :func:`_extract_based_on_fact_ids` reads
+    ``based_on`` from it.
+    """
+    if getattr(conn, "backend_type", "postgresql") == "oracle":
+        return "reflect_response"
+    return "reflect_response->'based_on' AS based_on"
+
+
+def _extract_based_on_fact_ids(mm_row: Any) -> list[str]:
+    """Extract cited memory-backed fact IDs from a ``mental_models`` row.
+
+    Accepts rows carrying either a projected ``based_on`` column (PostgreSQL
+    ``reflect_response->'based_on' AS based_on``) or the full ``reflect_response``
+    column (Oracle or full row reads). Returns ``[]`` when grounding is NULL,
+    absent, or malformed.
+    """
+    try:
+        raw_based_on = mm_row["based_on"]
+    except (KeyError, IndexError, TypeError):
+        try:
+            reflect_response = mm_row["reflect_response"]
+        except (KeyError, IndexError, TypeError):
+            return []
+        if isinstance(reflect_response, str):
+            try:
+                reflect_response = json.loads(reflect_response)
+            except json.JSONDecodeError:
+                return []
+        raw_based_on = reflect_response.get("based_on") if isinstance(reflect_response, dict) else None
+    else:
+        if isinstance(raw_based_on, str):
+            try:
+                raw_based_on = json.loads(raw_based_on)
+            except json.JSONDecodeError:
+                return []
+    return based_on_fact_ids(raw_based_on if isinstance(raw_based_on, dict) else None)
+
+
 def _count_retrieved_facts(tool_trace: list[ToolCallTrace]) -> dict[str, int]:
     """Count what a refresh's tool calls actually returned, by fact type.
 
@@ -23389,6 +23438,84 @@ class MemoryEngine(MemoryEngineInterface):
         )
         return len(live_ids) < len(cited_ids)
 
+    async def _models_with_retracted_grounding(
+        self,
+        conn: DatabaseConnection,
+        bank_id: str,
+        rows: Sequence[Any],
+        *,
+        chunk_size: int = _LIVE_MEMORY_IDS_BATCH_SIZE,
+    ) -> set[str]:
+        """Identify which mental models in ``rows`` cite memories that no longer exist.
+
+        Extracts ``based_on_fact_ids`` across all input rows, unions unique cited IDs,
+        and calls ``get_memories().live_memory_ids`` in bounded chunks (O(1) queries
+        for normal banks) instead of issuing 2 sequential queries per model.
+
+        Each row must carry ``id`` and either a projected ``based_on`` column (from
+        :func:`_mental_model_based_on_select_expr`) or ``reflect_response``.
+        """
+        from .memories import get_memories
+
+        cited_by_model: dict[str, list[str]] = {}
+        all_cited_ids: list[str] = []
+        seen_cited: set[str] = set()
+        for row in rows:
+            cited = _extract_based_on_fact_ids(row)
+            if not cited:
+                continue
+            mm_id = str(row["id"])
+            cited_by_model[mm_id] = cited
+            for fact_id in cited:
+                if fact_id not in seen_cited:
+                    seen_cited.add(fact_id)
+                    all_cited_ids.append(fact_id)
+
+        if not all_cited_ids:
+            return set()
+
+        memories = get_memories()
+        live_ids_lower: set[str] = set()
+        effective_chunk_size = max(1, chunk_size)
+        for start in range(0, len(all_cited_ids), effective_chunk_size):
+            chunk = all_cited_ids[start : start + effective_chunk_size]
+            live_chunk = await memories.live_memory_ids(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=chunk)
+            live_ids_lower.update(fid.lower() for fid in live_chunk)
+
+        return {
+            mm_id
+            for mm_id, cited in cited_by_model.items()
+            if any(fact_id.lower() not in live_ids_lower for fact_id in cited)
+        }
+
+    async def compute_mental_models_need_refresh(
+        self,
+        conn: DatabaseConnection,
+        bank_id: str,
+        rows: Sequence[Any],
+        *,
+        watermark: datetime | None = None,
+    ) -> dict[str, bool]:
+        """Batched staleness + retracted-grounding check for refresh triggers.
+
+        Combines :meth:`compute_mental_models_are_stale` (forward memory writes in
+        scope) with :meth:`_models_with_retracted_grounding` (missing cited memories)
+        for rows not already marked stale, in O(1) queries per bank.
+
+        Read-only polling surfaces (list, page tree, reflect) continue to call
+        :meth:`compute_mental_models_are_stale` directly without retraction checks.
+        """
+        if not rows:
+            return {}
+        scopes = {str(row["id"]): _mental_model_stale_scope_from_row(row, key=str(row["id"])) for row in rows}
+        stale = await self.compute_mental_models_are_stale(conn, bank_id, scopes, watermark=watermark)
+        fresh_rows = [row for row in rows if not stale.get(str(row["id"]), False)]
+        if fresh_rows:
+            retracted = await self._models_with_retracted_grounding(conn, bank_id, fresh_rows)
+            for mm_id in retracted:
+                stale[mm_id] = True
+        return stale
+
     async def _submit_refreshes_for_retracted_grounding(
         self, bank_id: str, *, request_context: "RequestContext"
     ) -> int:
@@ -23437,16 +23564,18 @@ class MemoryEngine(MemoryEngineInterface):
                     conn=conn, fq_table=fq_table, bank_id=bank_id
                 ):
                     return 0
+                based_on_expr = _mental_model_based_on_select_expr(conn)
                 rows = await conn.fetch(
                     f"""
-                    SELECT id FROM {fq_table("mental_models")}
+                    SELECT id, {based_on_expr} FROM {fq_table("mental_models")}
                     WHERE bank_id = $1
                       AND (("trigger"->>'refresh_after_consolidation')::boolean = true
                            OR COALESCE("trigger"->>'refresh_cron', '') <> '')
                     """,
                     bank_id,
                 )
-                affected = [row["id"] for row in rows if await self._has_retracted_grounding(conn, bank_id, row["id"])]
+                retracted_ids = await self._models_with_retracted_grounding(conn, bank_id, rows)
+                affected = [row["id"] for row in rows if str(row["id"]) in retracted_ids]
         except Exception as exc:
             logger.warning(f"[MENTAL_MODELS] Could not scan {bank_id} for retracted grounding: {exc}")
             return 0
