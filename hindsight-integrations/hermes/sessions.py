@@ -15,10 +15,12 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 from hermes_cli.urllib_security import open_credentialed_url
@@ -86,9 +88,23 @@ class _AppendReply(BaseModel):
     checking: bool = False
 
 
+_DEFAULT_MAX_QUEUE_SIZE = 32
+
+
+@dataclass
+class _QueuedAppend:
+    messages: list[dict[str, Any]]
+    turn_end: bool = False
+    timeout: float | None = None
+    on_success: Callable[[], None] | None = None
+
+
 class SessionLink:
     """One Hermes session's link to its Hindsight session. Thoughts are handed over until acknowledged:
-    ``take_thoughts`` returns the ones not delivered yet, and the next request acknowledges them."""
+    ``take_thoughts`` returns the ones not delivered yet, and the next request acknowledges them.
+
+    Mid-turn live events (turn starts, tool results) are enqueued via ``enqueue_append`` onto a bounded
+    per-session FIFO queue drained by a lazy daemon worker so the agent loop never blocks on network I/O."""
 
     def __init__(
         self,
@@ -99,23 +115,132 @@ class SessionLink:
         session_id: str,
         options: SessionOptions,
         timeout: float = 10.0,
+        max_queue_size: int = _DEFAULT_MAX_QUEUE_SIZE,
     ) -> None:
         self._url = (
             f"{api_url.rstrip('/')}/v1/default/banks/{quote(bank_id, safe='')}/sessions/{quote(session_id, safe='')}"
         )
+        self._session_id = session_id
         self._api_key = api_key
         self._options: SessionOptions | None = options  # sent until the first append succeeds
         self._timeout = timeout
+        self._max_queue_size = max(1, int(max_queue_size))
         self._acked = 0
         self._pending: list[SessionThought] = []
         self._lock = threading.Lock()
+        self._queue_cond = threading.Condition()
+        self._queue: deque[_QueuedAppend] = deque()
+        self._worker: threading.Thread | None = None
+        self._in_flight = False
+        self._closed = False
         self.supported = True
+
+    def _ensure_worker_locked(self) -> None:
+        """Start the single per-session daemon worker thread (caller holds ``self._queue_cond``)."""
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(
+                target=self._worker_loop,
+                daemon=True,
+                name=f"hindsight-session-{self._session_id[:8]}",
+            )
+            self._worker.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._queue_cond:
+                while not self._queue and not self._closed:
+                    self._queue_cond.wait()
+                if not self._queue and self._closed:
+                    return
+                item = self._queue.popleft()
+                self._in_flight = True
+            try:
+                if self.supported:
+                    res = self.append(item.messages, turn_end=item.turn_end, timeout=item.timeout)
+                    if res.supported and item.on_success is not None:
+                        item.on_success()
+            except Exception as exc:
+                logger.warning("Hindsight session: async append failed: %s", exc)
+            finally:
+                with self._queue_cond:
+                    self._in_flight = False
+                    if not self.supported:
+                        self._queue.clear()
+                    self._queue_cond.notify_all()
+
+    def enqueue_append(
+        self,
+        messages: list[dict[str, Any]] | None = None,
+        *,
+        turn_end: bool = False,
+        timeout: float | None = None,
+        on_success: Callable[[], None] | None = None,
+    ) -> bool:
+        """Enqueue an append on this session's ordered background worker without blocking.
+
+        Returns False and drops the event if the link is closed, unsupported, or the bounded queue
+        is full (an offline backend cannot grow memory without bound; ``_sync_session_turn`` sends
+        the complete turn at turn end).
+        """
+        with self._queue_cond:
+            if self._closed or not self.supported:
+                return False
+            if len(self._queue) >= self._max_queue_size:
+                logger.debug(
+                    "Hindsight session %s async queue full (%d); dropping mid-turn event",
+                    self._session_id,
+                    self._max_queue_size,
+                )
+                return False
+            self._queue.append(
+                _QueuedAppend(
+                    messages=list(messages or []),
+                    turn_end=turn_end,
+                    timeout=timeout,
+                    on_success=on_success,
+                )
+            )
+            self._ensure_worker_locked()
+            self._queue_cond.notify_all()
+            return True
+
+    def flush(self, timeout: float | None = None, *, drop_pending_on_timeout: bool = False) -> bool:
+        """Wait until queued mid-turn appends (and any in-flight worker request) finish.
+
+        Returns True when drained, False on timeout. When ``drop_pending_on_timeout`` is True,
+        unstarted queued items are cleared on timeout so they cannot race after a turn-end append.
+        """
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self._queue_cond:
+            while self._queue or self._in_flight:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if drop_pending_on_timeout:
+                            self._queue.clear()
+                        return False
+                    self._queue_cond.wait(timeout=remaining)
+                else:
+                    self._queue_cond.wait()
+            return True
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Stop accepting new queued appends, drain pending items up to ``timeout``, and stop the worker."""
+        with self._queue_cond:
+            self._closed = True
+            self._queue_cond.notify_all()
+        self.flush(timeout=timeout, drop_pending_on_timeout=True)
+        with self._queue_cond:
+            self._queue_cond.notify_all()
 
     def append(
         self, messages: list[dict[str, Any]] | None = None, *, turn_end: bool = False, timeout: float | None = None
     ) -> AppendResult:
+        with self._lock:
+            acked = self._acked
+            options = self._options
         body = _AppendBody(
-            messages=messages or [], acked_thought=self._acked, turn_end=turn_end or None, session=self._options
+            messages=messages or [], acked_thought=acked, turn_end=turn_end or None, session=options
         )
         req = urllib.request.Request(self._url, data=body.model_dump_json(exclude_none=True).encode(), method="POST")
         req.add_header("Content-Type", "application/json")
@@ -131,7 +256,6 @@ class SessionLink:
                 self.supported = False
                 return AppendResult(supported=False)
             raise
-        self._options = None
         thoughts = [
             SessionThought(
                 seq=n.seq,
@@ -143,6 +267,7 @@ class SessionLink:
             for n in reply.thoughts
         ]
         with self._lock:
+            self._options = None
             known = {n.seq for n in self._pending}
             self._pending += [n for n in thoughts if n.seq not in known]
         return AppendResult(supported=True, thoughts=thoughts, checking=reply.checking)
@@ -151,6 +276,7 @@ class SessionLink:
         """The thoughts not handed over yet: asks the session once (never waits for a running check; a
         thought not back yet reaches the agent on a later tool result or turn). A ``wait_s`` that polled
         while a check ran was dropped: it only delayed replies for a thought that rarely came in time."""
+        self.flush(timeout=2.0)
         self.append()
         return self.pop_thoughts()
 
@@ -158,8 +284,8 @@ class SessionLink:
         """The thoughts earlier requests brought back and not handed over yet, without asking again."""
         with self._lock:
             thoughts, self._pending = self._pending, []
-        if thoughts:
-            self._acked = max(self._acked, *(n.seq for n in thoughts))
+            if thoughts:
+                self._acked = max(self._acked, *(n.seq for n in thoughts))
         return thoughts
 
 

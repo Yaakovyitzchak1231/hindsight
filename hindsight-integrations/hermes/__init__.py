@@ -451,19 +451,42 @@ _append_capability_lock = threading.Lock()
 _append_probe_unreachable_at: Dict[tuple[str, str | None], float] = {}
 _APPEND_PROBE_RETRY_S = 60.0
 
+_VERSION_PROBE_PATHS = ("/v1/version", "/version", "/api/version")
+_VERSION_PROBE_TIMEOUT_S = 3.0
+_version_probe_cache: Dict[tuple[str, str | None], str | None] = {}
+_version_probe_lock = threading.Lock()
+
 
 class _VersionProbeUnreachable(Exception):
     """No version path answered: the server is down or slow, so its version is still unknown."""
 
 
-def _fetch_hindsight_api_version(api_url: str, api_key: str | None = None, timeout: float = 5.0) -> str | None:
+def _api_key_fingerprint(api_key: str | None) -> str | None:
+    if not api_key:
+        return None
+    try:
+        from agent.credential_persistence import fingerprint_secret_value
+
+        return fingerprint_secret_value(api_key)
+    except Exception:
+        import hashlib
+
+        return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+
+
+def _fetch_hindsight_api_version(
+    api_url: str, api_key: str | None = None, timeout: float = _VERSION_PROBE_TIMEOUT_S
+) -> str | None:
     """The server's version, or None when it answered without one (an API older than /version).
 
-    ``/v1/version`` first: an ingress that routes only ``/v1`` to the API hands a bare ``/version``
-    to whatever else it fronts, whose 404 read as "no version" (same order as coding-agents, #5286).
-    ``/api/version`` last: a proxy that fronts the control plane at the root answers there with the
-    API's own version, which it relays (#6137).
-    Raises ``_VersionProbeUnreachable`` when no version came back and either path failed to answer
+    Probes ``/v1/version``, ``/version``, and ``/api/version`` concurrently under one shared
+    ``timeout`` while preserving path precedence:
+    - ``/v1/version`` first: an ingress that routes only ``/v1`` to the API hands a bare ``/version``
+      to whatever else it fronts, whose 404 read as "no version" (same order as coding-agents, #5286).
+    - ``/api/version`` last: a proxy that fronts the control plane at the root answers there with the
+      API's own version, which it relays (#6137).
+    Caches valid answers per ``(api_url, api_key_fingerprint)``; never caches unreachable outcomes.
+    Raises ``_VersionProbeUnreachable`` when no version came back and any path failed to answer
     (connection error, timeout, 5xx), so the caller can tell "unknown" from "old": only a 4xx or a
     versionless body from every path means the server is old.
     """
@@ -472,33 +495,79 @@ def _fetch_hindsight_api_version(api_url: str, api_key: str | None = None, timeo
 
     if not api_url:
         return None
+    cache_key = (api_url, _api_key_fingerprint(api_key))
+    with _version_probe_lock:
+        if cache_key in _version_probe_cache:
+            return _version_probe_cache[cache_key]
+
     headers = {"User-Agent": _USER_AGENT}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    unanswered = False
-    for path in ("/v1/version", "/version", "/api/version"):
-        url = api_url.rstrip("/") + path
+
+    base = api_url.rstrip("/")
+    cond = threading.Condition()
+    # Per-path outcome: None (pending), ("ok", version), ("miss", None), or ("unanswered", None).
+    outcomes: list[tuple[str, str | None] | None] = [None] * len(_VERSION_PROBE_PATHS)
+
+    def _probe(index: int, path: str) -> None:
+        url = base + path
+        outcome: tuple[str, str | None]
         try:
             # Hermes' opener: a redirect to another host does not get the Authorization header (the API key).
             with open_credentialed_url(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
                 data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))  # capped (#5598)
         except urllib.error.HTTPError as exc:
-            unanswered = unanswered or exc.code >= 500  # a 4xx is an answer: this path is not served
+            outcome = ("unanswered", None) if exc.code >= 500 else ("miss", None)
             logger.debug("Hindsight version probe %s answered %s", url, exc.code)
-            continue
         except ValueError as exc:  # not our JSON (an HTML page behind a proxy): an answer, not an outage
+            outcome = ("miss", None)
             logger.debug("Hindsight version probe %s returned no JSON: %s", url, exc)
-            continue
         except Exception as exc:
-            unanswered = True
+            outcome = ("unanswered", None)
             logger.debug("Hindsight version probe failed for %s: %s", url, exc)
-            continue
-        version = (data.get("version") or data.get("api_version")) if isinstance(data, dict) else None
-        if version:
-            return str(version)
-    if unanswered:
+        else:
+            version = (data.get("version") or data.get("api_version")) if isinstance(data, dict) else None
+            outcome = ("ok", str(version)) if version else ("miss", None)
+        with cond:
+            outcomes[index] = outcome
+            cond.notify_all()
+
+    for idx, path in enumerate(_VERSION_PROBE_PATHS):
+        threading.Thread(target=_probe, args=(idx, path), daemon=True, name=f"hindsight-ver-{idx}").start()
+
+    deadline = time.monotonic() + timeout
+    with cond:
+        while True:
+            # Return as soon as the highest-precedence valid version is decided: every path before it
+            # has finished without returning a version.
+            decided_version: str | None = None
+            all_prior_done = True
+            for item in outcomes:
+                if item is None:
+                    all_prior_done = False
+                    break
+                if item[0] == "ok":
+                    decided_version = item[1]
+                    break
+            if decided_version is not None or all_prior_done:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            cond.wait(timeout=remaining)
+        snapshot = list(outcomes)
+
+    for item in snapshot:
+        if item is not None and item[0] == "ok":
+            version = item[1]
+            with _version_probe_lock:
+                return _version_probe_cache.setdefault(cache_key, version)
+
+    if any(item is None or item[0] == "unanswered" for item in snapshot):
         raise _VersionProbeUnreachable(api_url)
-    return None
+
+    with _version_probe_lock:
+        return _version_probe_cache.setdefault(cache_key, None)
 
 
 def _check_api_supports_update_mode_append(api_url: str, api_key: str | None = None) -> bool:
@@ -983,8 +1052,13 @@ def _session_never_stored(exc: Exception) -> bool:
     return isinstance(reason, ConnectionError)
 
 
-# How long a tool result waits for its live-session send (see on_tool_result).
+# How long a queued mid-turn live-session send waits before timing out on its background worker.
 _TOOL_RESULT_SEND_TIMEOUT_S = 2.0
+# Bounded timeouts for _sync_session_turn so flush + up to two append attempts stay strictly
+# below Hermes' 30s _BACKGROUND_CALL_STALL_S threshold instead of stalling up to 240s.
+_SESSION_QUEUE_FLUSH_TIMEOUT_S = 2.0
+_SESSION_TURN_APPEND_TIMEOUT_S = 12.0
+_SESSION_TURN_TOTAL_TIMEOUT_S = 25.0
 
 
 class HindsightMemoryProvider(MemoryProvider):
@@ -2533,30 +2607,59 @@ class HindsightMemoryProvider(MemoryProvider):
         """The configured mental models and pages, in order, read once per session (#5285).
 
         Read once and kept, so the system prompt stays byte-identical for the whole session and
-        prompt caching keeps working; a refreshed model shows up in the next session. Each read is
-        a stored-document read (no LLM call), bounded to a few seconds; one that fails is skipped
-        with a warning. In local_embedded mode a daemon that is not up yet is not started for this:
-        the session goes without and the next one picks it up."""
+        prompt caching keeps working; a refreshed model shows up in the next session. All entries
+        are fetched concurrently under one shared wall-clock budget (``_SESSION_CONTEXT_TIMEOUT``);
+        one that fails or times out is skipped with a warning. In local_embedded mode a daemon that
+        is not up yet is not started for this: the session goes without and the next one picks it up."""
         if not self._session_context_refs:
             return ""
         if self._mode == "local_embedded" and not _daemon_is_running(self._config.get("profile", "hermes")):
             logger.info("Hindsight session_context skipped: the local daemon is not running yet")
             return ""
-        sections = []
-        for entry in self._session_context_refs:
-            try:
-                client = self._get_client()
+
+        client = self._get_client()
+        refs = list(self._session_context_refs)
+
+        async def _fetch_all() -> list[tuple[Any, Any, Exception | None]]:
+            async def _fetch_one(entry):
                 if entry.kind == "page":
                     get_page = _pages_method(client, "aget_page", "aget_knowledge_page")
-                    doc = _run_sync(get_page(bank_id=self._bank_id, page_id=entry.ref), _SESSION_CONTEXT_TIMEOUT)
-                    content = getattr(doc, "body", None)
+                    doc = await get_page(bank_id=self._bank_id, page_id=entry.ref)
+                    return doc, getattr(doc, "body", None)
+                doc = await client.aget_mental_model(
+                    bank_id=self._bank_id, mental_model_id=entry.ref, detail="content"
+                )
+                return doc, getattr(doc, "content", None)
+
+            tasks = [asyncio.create_task(_fetch_one(entry)) for entry in refs]
+            _, pending = await asyncio.wait(tasks, timeout=_SESSION_CONTEXT_TIMEOUT)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            results: list[tuple[Any, Any, Exception | None]] = []
+            for task in tasks:
+                if task in pending or task.cancelled():
+                    results.append((None, None, TimeoutError(f"timed out after {_SESSION_CONTEXT_TIMEOUT}s")))
                 else:
-                    doc = _run_sync(
-                        client.aget_mental_model(bank_id=self._bank_id, mental_model_id=entry.ref, detail="content"),
-                        _SESSION_CONTEXT_TIMEOUT,
-                    )
-                    content = getattr(doc, "content", None)
-            except Exception as exc:
+                    exc = task.exception()
+                    if exc is not None:
+                        results.append((None, None, exc))
+                    else:
+                        doc, content = task.result()
+                        results.append((doc, content, None))
+            return results
+
+        try:
+            fetched = _run_sync(_fetch_all(), _SESSION_CONTEXT_TIMEOUT + 1.0)
+        except Exception as exc:
+            logger.warning("Hindsight session_context: could not load entries: %s", exc)
+            return ""
+
+        sections = []
+        for entry, (doc, content, exc) in zip(refs, fetched):
+            if exc is not None:
                 logger.warning("Hindsight session_context: could not read %s %s: %s", entry.kind, entry.ref, exc)
                 continue
             if not (content or "").strip():
@@ -2781,13 +2884,13 @@ class HindsightMemoryProvider(MemoryProvider):
                 bank_id=self._bank_id,
                 session_id=self._session_id,
                 options=options,
-                timeout=float(self._timeout),
+                timeout=min(float(self._timeout), _SESSION_TURN_APPEND_TIMEOUT_S),
             )
         return self._session_link if self._session_link.supported else None
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
-        """The prompt goes into the session as soon as the turn starts, so the live session's heads-up check
-        runs while the agent reads it; a thought it writes reaches the agent on a later tool result or turn."""
+        """Queue the prompt into the session asynchronously as soon as the turn starts, so the live
+        session's heads-up check runs off the agent thread; thoughts arrive on a later tool result or turn."""
         link = self._session() if self._thoughts else None
         if link is None or not message:
             return
@@ -2795,10 +2898,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._turn_started = True
         # Cleaned like the turn's end sends it: the server keeps the first copy of an id.
         prompt = _clean_messages([{"id": f"t{self._turn_label()}:0", "role": "user", "content": message}])
-        try:
-            link.append(_stamped(prompt))
-        except Exception as exc:
-            logger.warning("Hindsight session: prompt not sent: %s", exc)
+        link.enqueue_append(_stamped(prompt), timeout=_TOOL_RESULT_SEND_TIMEOUT_S)
 
     def _turn_label(self) -> str:
         """The current turn in message ids: this provider's run, then its turn number."""
@@ -2820,26 +2920,38 @@ class HindsightMemoryProvider(MemoryProvider):
         link = self._session()
         if link is None:
             return False
+        deadline = time.monotonic() + _SESSION_TURN_TOTAL_TIMEOUT_S
+        # Order after any queued mid-turn appends (bounded so a hung server cannot stall here).
+        link.flush(timeout=_SESSION_QUEUE_FLUSH_TIMEOUT_S, drop_pending_on_timeout=True)
+        if not link.supported:
+            return False
         if not self._turn_started:  # an older Hermes, without on_turn_start
             self._session_turn += 1
         self._turn_started = False
+        sent_calls = set(self._sent_calls)
+        self._sent_calls = set()
         # Ids first, then the shared cleanup (as the per-turn retain does): a dropped row must not
         # shift the ids of the rows after it.
         turn = _clean_turn(
-            turn_messages(transcript, self._turn_label(), self._sent_calls),
+            turn_messages(transcript, self._turn_label(), sent_calls),
             bot_label,
             tool_outputs=self._retain_tool_outputs,
         )
-        self._sent_calls = set()
         if turn.skipped:
             logger.debug("sync_turn: nothing of the turn sent to the session (%s)", turn.skipped)
         # A skipped turn still ends: the session closes it with nothing more saved.
         batch = [] if turn.skipped else _stamped(turn.messages)
+        per_attempt_cap = min(float(self._timeout), _SESSION_TURN_APPEND_TIMEOUT_S)
         try:
+            first_timeout = min(per_attempt_cap, max(0.1, deadline - time.monotonic()))
             try:
-                link.append(batch, turn_end=True)
-            except Exception:
-                link.append(batch, turn_end=True)  # once more: the messages carry ids, a resend is safe
+                link.append(batch, turn_end=True, timeout=first_timeout)
+            except Exception as first_exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.1:
+                    raise first_exc
+                retry_timeout = min(per_attempt_cap, remaining)
+                link.append(batch, turn_end=True, timeout=retry_timeout)  # once more: ids make resend safe
         except Exception as exc:
             if _session_never_stored(exc):
                 # Refused or unreachable: the turn is retained the old way instead of being lost.
@@ -2854,29 +2966,25 @@ class HindsightMemoryProvider(MemoryProvider):
         self, tool_name: str = "", args: Any = None, result: Any = None, tool_call_id: str = "", **_: Any
     ) -> str | None:
         """A tool result of this provider's chat, from Hermes' ``transform_tool_result`` hook
-        (``_on_tool_result``): the call goes into the session as soon as the tool returns, so the live
-        session checks it mid-turn, and any thought already back rides on this result. Never waits for a
-        check: a thought that is not back yet reaches the agent on a later tool result."""
+        (``_on_tool_result``): enqueues the call asynchronously into the session's ordered queue
+        so the agent thread never blocks on network I/O, and immediately returns any already-buffered
+        thoughts via ``link.pop_thoughts()``."""
         link = self._session() if self._thoughts and self._turn_started else None
         if link is None or not tool_call_id:
             return None
-        try:
-            # Short: Hermes waits on this hook before the agent sees the result. A call not sent now
-            # still reaches the session with the turn's end.
-            link.append(
-                _stamped(
-                    _clean_messages(
-                        tool_call_messages(self._turn_label(), tool_call_id, tool_name, args, result),
-                        tool_outputs=self._retain_tool_outputs,
-                    )
-                ),
-                timeout=_TOOL_RESULT_SEND_TIMEOUT_S,
+        turn_sent_calls = self._sent_calls
+        payload = _stamped(
+            _clean_messages(
+                tool_call_messages(self._turn_label(), tool_call_id, tool_name, args, result),
+                tool_outputs=self._retain_tool_outputs,
             )
-            self._sent_calls.add(tool_call_id)
-            thoughts = link.pop_thoughts()
-        except Exception as exc:
-            logger.warning("Hindsight session: tool call not sent: %s", exc)
-            return None
+        )
+        link.enqueue_append(
+            payload,
+            timeout=_TOOL_RESULT_SEND_TIMEOUT_S,
+            on_success=lambda: turn_sent_calls.add(tool_call_id),
+        )
+        thoughts = link.pop_thoughts()
         return f"{result}\n\n{thoughts_block(thoughts)}" if thoughts else None
 
     def recall_status(self) -> Optional[RecallStatus]:
@@ -3498,8 +3606,11 @@ class HindsightMemoryProvider(MemoryProvider):
         # The new session reads session_context afresh: the bank may have changed above, and a
         # mental model refreshed since the last session is picked up here, as the docs promise.
         self._session_context_block = None
-        # The new Hermes session is a new Hindsight session; the old one goes idle and saves itself.
+        # The new Hermes session is a new Hindsight session; close the old link cleanly first.
+        old_link = self._session_link
         self._session_link, self._session_turn, self._turn_started = None, 0, False
+        if old_link is not None:
+            old_link.close(timeout=_SESSION_QUEUE_FLUSH_TIMEOUT_S)
         self._session_run = uuid.uuid4().hex[:8]  # switching back to an earlier session must not reuse its ids
         self._sent_calls = set()
         logger.debug(
@@ -3669,6 +3780,8 @@ class HindsightMemoryProvider(MemoryProvider):
             self._flush_buffered_turns("flush-on-shutdown")
         # Stop accepting retain jobs first so late sync_turn() calls are dropped.
         self._shutting_down.set()
+        if (link := self._session_link) is not None:
+            link.close(timeout=_SESSION_QUEUE_FLUSH_TIMEOUT_S)
         # The writer finishes in-flight work then exits on the sentinel; the
         # bounded join keeps shutdown predictable even if the daemon is wedged.
         if (writer := self._writer_thread) is not None and writer.is_alive():

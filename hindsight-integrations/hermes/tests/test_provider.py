@@ -749,6 +749,7 @@ def test_version_probe_reads_a_bounded_body(monkeypatch):
             reads.append(size)
             return body.read(size)
 
+    monkeypatch.setattr(plugin, "_version_probe_cache", {})
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: _Resp())
     plugin._fetch_hindsight_api_version("http://hs.test")
     assert reads and all(0 < size <= 65536 for size in reads)
@@ -781,6 +782,7 @@ def version_probe(monkeypatch):
     monkeypatch.setitem(sys.modules, "agent.credential_persistence", SimpleNamespace(fingerprint_secret_value=str))
     monkeypatch.setattr(plugin, "_append_capability_cache", {})
     monkeypatch.setattr(plugin, "_append_probe_unreachable_at", {})
+    monkeypatch.setattr(plugin, "_version_probe_cache", {})
 
     def _serve(routes):
         server = _VersionServer(routes)
@@ -796,12 +798,12 @@ def test_an_unreachable_server_is_asked_again_not_cached(version_probe, monkeypa
     assert plugin._check_api_supports_update_mode_append("http://hs.test") is False
     # Inside the retry window a hung server is not asked again on every turn.
     assert plugin._check_api_supports_update_mode_append("http://hs.test") is False
-    assert down.calls == ["/v1/version", "/version", "/api/version"]
+    assert set(down.calls) == {"/v1/version", "/version", "/api/version"}
 
     monkeypatch.setattr(plugin, "_APPEND_PROBE_RETRY_S", 0.0)
     up = version_probe({"/v1/version": {"api_version": "0.10.3"}})
     assert plugin._check_api_supports_update_mode_append("http://hs.test") is True
-    assert up.calls == ["/v1/version"]
+    assert "/v1/version" in up.calls
 
 
 def test_a_server_error_counts_as_unreachable(version_probe, monkeypatch):
@@ -826,21 +828,68 @@ def test_an_old_server_answer_is_cached(version_probe):
     old = version_probe({"/v1/version": 404, "/version": 404})
     assert plugin._check_api_supports_update_mode_append("http://hs.test") is False
     assert plugin._check_api_supports_update_mode_append("http://hs.test") is False
-    assert old.calls == ["/v1/version", "/version", "/api/version"]
+    assert set(old.calls) == {"/v1/version", "/version", "/api/version"}
 
 
 def test_version_falls_back_to_the_bare_path(version_probe):
     """Servers that predate the /v1 alias still answer /version (coding-agents order, #5286)."""
     server = version_probe({"/v1/version": 404, "/version": {"version": "0.5.0"}})
     assert plugin._check_api_supports_update_mode_append("http://hs.test") is True
-    assert server.calls == ["/v1/version", "/version"]
+    assert "/v1/version" in server.calls and "/version" in server.calls
 
 
 def test_version_falls_back_to_the_control_plane_path(version_probe):
     """#6137: a proxy that fronts the control plane at the root answers only /api/version."""
     server = version_probe({"/v1/version": 404, "/version": 404, "/api/version": {"version": "1.0.0"}})
     assert plugin._check_api_supports_update_mode_append("http://hs.test") is True
-    assert server.calls == ["/v1/version", "/version", "/api/version"]
+    assert set(server.calls) == {"/v1/version", "/version", "/api/version"}
+
+
+def test_version_probe_runs_concurrently_with_precedence_and_caches_per_key(monkeypatch):
+    """All three paths are probed concurrently under one shared timeout; higher-precedence paths
+    win even if lower-precedence paths respond faster, and results are cached per (url, key)."""
+    import io
+    import urllib.request
+
+    monkeypatch.setitem(sys.modules, "agent.credential_persistence", SimpleNamespace(fingerprint_secret_value=str))
+    monkeypatch.setattr(plugin, "_version_probe_cache", {})
+
+    started = threading.Barrier(3, timeout=2.0)
+    calls: list[tuple[str, str | None]] = []
+    calls_lock = threading.Lock()
+
+    def concurrent_urlopen(req, timeout):
+        path = req.full_url.split("hs.test", 1)[1]
+        auth = req.headers.get("Authorization")
+        with calls_lock:
+            calls.append((path, auth))
+        # All 3 probes must arrive at the barrier concurrently.
+        started.wait()
+        if path == "/v1/version":
+            time.sleep(0.05)  # slower than /version and /api/version, yet must still win
+            return io.BytesIO(json.dumps({"version": "2.0.0"}).encode())
+        if path == "/version":
+            return io.BytesIO(json.dumps({"version": "1.0.0"}).encode())
+        return io.BytesIO(json.dumps({"version": "0.5.0"}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", concurrent_urlopen)
+
+    t0 = time.monotonic()
+    v1 = plugin._fetch_hindsight_api_version("http://hs.test", api_key="key-a", timeout=2.0)
+    elapsed = time.monotonic() - t0
+    assert v1 == "2.0.0"
+    assert elapsed < 1.0
+    assert {p for p, _ in calls} == {"/v1/version", "/version", "/api/version"}
+
+    # Second call with same (url, key) hits cache without making new requests.
+    count_after_first = len(calls)
+    assert plugin._fetch_hindsight_api_version("http://hs.test", api_key="key-a", timeout=2.0) == "2.0.0"
+    assert len(calls) == count_after_first
+
+    # Different API key gets its own cache entry and probes again.
+    started.reset()
+    assert plugin._fetch_hindsight_api_version("http://hs.test", api_key="key-b", timeout=2.0) == "2.0.0"
+    assert len(calls) == count_after_first + 3
 
 
 def test_retain_tool_honours_retain_async(provider):
@@ -1493,6 +1542,36 @@ def test_session_context_skipped_while_the_embedded_daemon_is_down(provider, mon
     monkeypatch.setattr(plugin, "_daemon_is_running", lambda profile: False)
     assert "Session Context" not in instance.system_prompt_block()
     assert client.reads == []
+
+
+def test_session_context_fetches_entries_concurrently_within_one_shared_budget(provider, monkeypatch):
+    """Multiple configured mental models and pages fetch in parallel under one shared wall-clock
+    budget; completed entries are kept in order even when another entry times out."""
+    monkeypatch.setattr(plugin, "_SESSION_CONTEXT_TIMEOUT", 0.35)
+
+    class _SlowContextClient(FakeClient):
+        async def aget_mental_model(self, *, bank_id, mental_model_id, detail):
+            if mental_model_id == "hung":
+                await asyncio.sleep(5.0)
+            else:
+                await asyncio.sleep(0.15)
+            return SimpleNamespace(name=f"Model {mental_model_id}", content=f"body {mental_model_id}")
+
+        async def aget_page(self, *, bank_id, page_id):
+            await asyncio.sleep(0.15)
+            return SimpleNamespace(name=f"Page {page_id}", body=f"page {page_id}")
+
+    instance, _ = provider({"session_context": "page:p1, m1, hung, m2"}, client=_SlowContextClient())
+    t0 = time.monotonic()
+    block = instance.system_prompt_block()
+    elapsed = time.monotonic() - t0
+    # 3 entries x 0.15s + 1 hung entry must finish within one ~0.35s shared budget (not 4 * 0.35s).
+    assert elapsed < 0.8
+    assert "## Page p1\npage p1" in block
+    assert "## Model m1\nbody m1" in block
+    assert "## Model m2\nbody m2" in block
+    assert "hung" not in block
+    assert block.index("## Page p1") < block.index("## Model m1") < block.index("## Model m2")
 
 
 def test_tool_call_lines_keep_only_distinct_web_addresses():

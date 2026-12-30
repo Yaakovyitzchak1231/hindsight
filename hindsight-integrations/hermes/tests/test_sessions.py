@@ -221,13 +221,18 @@ def test_tool_calls_stream_mid_turn_and_thoughts_ride_on_the_result_without_wait
     instance, _ = _session_provider(provider, server)
     instance.on_turn_start(1, "Fix the rounding")
     assert instance.on_tool_result("terminal", {"command": "ls"}, "pay.py", tool_call_id="c1") is None
+    assert instance._session_link.flush(timeout=2.0)
     live = server.bodies[-1]["messages"]
     assert _ids(live) == ["t1:call:c1", "t1:result:c1"]
     assert live[0]["tool_calls"][0]["function"]["name"] == "terminal"
 
+    # Server returns a thought on c2's background append; c2 returns immediately without waiting,
+    # and the already-buffered thought rides on the next tool result (c3).
     server.thoughts = [{"seq": 3, "text": "Half cents round down.", "source": {}}]
-    out = instance.on_tool_result("patch", {"path": "pay.py"}, "ok", tool_call_id="c2")
-    assert out.startswith("ok") and "Half cents round down." in out
+    assert instance.on_tool_result("patch", {"path": "pay.py"}, "ok", tool_call_id="c2") is None
+    assert instance._session_link.flush(timeout=2.0)
+    out = instance.on_tool_result("terminal", {"command": "pytest"}, "passed", tool_call_id="c3")
+    assert out.startswith("passed") and "Half cents round down." in out
 
     messages = [
         {"role": "user", "content": "Fix the rounding"},
@@ -243,13 +248,19 @@ def test_tool_calls_stream_mid_turn_and_thoughts_ride_on_the_result_without_wait
             "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "patch", "arguments": "{}"}}],
         },
         {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c3", "content": "passed"},
         {"role": "assistant", "content": "Done."},
     ]
     instance.sync_turn("Fix the rounding", "Done.", messages=messages)
     instance.shutdown()
     turn = server.bodies[-1]
     # The calls sent live are not sent again; the text around them is.
-    assert _ids(turn["messages"]) == ["t1:0", "t1:1", "t1:5"]
+    assert _ids(turn["messages"]) == ["t1:0", "t1:1", "t1:7"]
     assert "tool_calls" not in turn["messages"][1] and turn["acked_thought"] == 3
 
 
@@ -269,8 +280,9 @@ def test_the_tool_result_hook_reaches_only_the_chat_the_call_came_from(provider,
     config = {"sessions_api": True, "thoughts": True, "api_url": server.url, "bank_id": "team"}
     a, _ = provider(config, session_id="s-a")
     b, _ = provider(config, session_id="s-b")
-    a.on_turn_start(1, "A's question")
     server.thoughts = [{"seq": 1, "text": "For A only.", "source": {}}]
+    a.on_turn_start(1, "A's question")
+    assert a._session_link.flush(timeout=2.0)
     # B's call while only A's turn runs: nobody takes it, and A's thought does not land on B's result.
     assert plugin._on_tool_result("terminal", {}, "b-out", tool_call_id="b1", session_id="s-b") is None
     assert not any("b1" in m["id"] for body in server.bodies for m in body["messages"])
@@ -278,14 +290,17 @@ def test_the_tool_result_hook_reaches_only_the_chat_the_call_came_from(provider,
     b.on_turn_start(1, "B's question")
     out = plugin._on_tool_result("terminal", {}, "a-out", tool_call_id="a1", session_id="s-a")
     assert out.startswith("a-out") and "For A only." in out
-    assert server.bodies[-1]["path"].endswith("/sessions/s-a")
+    assert a._session_link.flush(timeout=2.0)
+    assert any(b["path"].endswith("/sessions/s-a") and any("a1" in m["id"] for m in b["messages"]) for b in server.bodies)
     # An older Hermes names no session: with two turns running, the call goes nowhere.
+    assert b._session_link.flush(timeout=2.0)
     calls = len(server.bodies)
     assert plugin._on_tool_result("terminal", {}, "x", tool_call_id="x1") is None
     assert len(server.bodies) == calls
     # A chat that shut down mid-turn claims nothing more: the next unnamed call is B's alone.
     a.shutdown()
     plugin._on_tool_result("terminal", {}, "b-out", tool_call_id="b2")
+    assert b._session_link.flush(timeout=2.0)
     assert server.bodies[-1]["path"].endswith("/sessions/s-b")
     b.shutdown()
 
@@ -434,3 +449,106 @@ def test_extra_write_banks_still_get_every_turn_the_session_saves(provider, serv
     assert len(server.bodies) == 1
     assert [r["bank_id"] for r in client.retains] == ["shared"]
     assert "Fix the rounding" in client.retains[0]["items"][0]["content"]
+
+
+def test_on_turn_start_and_on_tool_result_return_immediately_when_endpoint_is_slow(provider, monkeypatch):
+    """on_turn_start and on_tool_result must enqueue asynchronously and return immediately even when
+    the Hindsight endpoint stalls, while preserving FIFO delivery order once reachable."""
+    import time
+
+    release = threading.Event()
+    received: list[list[str]] = []
+
+    def slow_open(req, *, timeout, **_):
+        body = json.loads(req.data.decode("utf-8"))
+        release.wait(timeout=5.0)
+        received.append([m["id"] for m in body["messages"]])
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b'{"thoughts": [], "checking": false}'
+
+        return _Resp()
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", slow_open)
+    instance, _ = provider({"sessions_api": True, "thoughts": True, "api_url": "http://127.0.0.1:9", "bank_id": "team"})
+    try:
+        t0 = time.monotonic()
+        instance.on_turn_start(1, "Start turn")
+        assert instance.on_tool_result("terminal", {"command": "ls"}, "out1", tool_call_id="c1") is None
+        assert instance.on_tool_result("terminal", {"command": "pwd"}, "out2", tool_call_id="c2") is None
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25, f"Live hooks blocked the calling thread for {elapsed:.3f}s"
+
+        release.set()
+        assert instance._session_link.flush(timeout=2.0)
+        assert [_ids([{"id": mid} for mid in batch]) for batch in received] == [
+            ["t1:0"],
+            ["t1:call:c1", "t1:result:c1"],
+            ["t1:call:c2", "t1:result:c2"],
+        ]
+    finally:
+        release.set()
+        instance.shutdown()
+
+
+def test_session_link_bounds_async_queue_when_backend_is_stalled(monkeypatch):
+    """An offline/stalled backend must not cause unbounded memory growth in SessionLink's queue."""
+    from hindsight_hermes.sessions import SessionLink, SessionOptions
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocked_open(req, *, timeout, **_):
+        started.set()
+        release.wait(timeout=5.0)
+        raise OSError("offline")
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", blocked_open)
+    link = SessionLink(
+        api_url="http://127.0.0.1:9",
+        api_key="",
+        bank_id="team",
+        session_id="s-bounded",
+        options=SessionOptions(document_id="s-bounded", thoughts=True),
+        timeout=1.0,
+        max_queue_size=3,
+    )
+    try:
+        assert link.enqueue_append([{"id": "0"}]) is True
+        assert started.wait(timeout=2.0)
+        # Queue accepts up to max_queue_size=3 items while item 0 is in flight, then drops excess.
+        accepted = [link.enqueue_append([{"id": str(i)}]) for i in range(1, 8)]
+        assert accepted == [True, True, True, False, False, False, False]
+    finally:
+        release.set()
+        link.close(timeout=2.0)
+
+
+def test_sync_session_turn_bounds_timeout_below_background_stall_threshold(provider, monkeypatch):
+    """_sync_session_turn must cap each link.append attempt and total timeout strictly below
+    Hermes' 30s _BACKGROUND_CALL_STALL_S threshold instead of stalling for 2x120s=240s."""
+    recorded_timeouts: list[float] = []
+
+    def failing_open(req, *, timeout, **_):
+        recorded_timeouts.append(timeout)
+        raise TimeoutError("simulated stall")
+
+    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", failing_open)
+    instance, _ = provider({"sessions_api": True, "api_url": "http://127.0.0.1:9", "bank_id": "team", "timeout": 120})
+    try:
+        instance._sync_session_turn(
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+            None,
+        )
+        assert len(recorded_timeouts) == 2
+        assert all(t <= plugin._SESSION_TURN_APPEND_TIMEOUT_S for t in recorded_timeouts)
+        assert sum(recorded_timeouts) + plugin._SESSION_QUEUE_FLUSH_TIMEOUT_S < 30.0
+    finally:
+        instance.shutdown()
