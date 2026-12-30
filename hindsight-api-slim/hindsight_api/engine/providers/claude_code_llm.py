@@ -8,12 +8,15 @@ configured as the API key, and otherwise with the host's `claude auth login`.
 """
 
 import asyncio
+import errno
+import inspect
 import json
 import logging
 import os
 import re
 import tempfile
 import time
+from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable
@@ -36,6 +39,53 @@ from hindsight_api.worker.stage import set_stage
 from ..response_models import LLMCallResult
 
 logger = logging.getLogger(__name__)
+
+# Linux MAX_ARG_STRLEN is 128 KiB (131,072 bytes) per single argv string.
+# Stay comfortably below it so `--system-prompt` or a string prompt passed via
+# CLI argv never triggers OS [Errno 7] E2BIG ("Argument list too long").
+_MAX_ARGV_BYTES = 100 * 1024
+
+
+class ClaudeCodePayloadTooLargeError(RuntimeError):
+    """Non-retryable error raised when a Claude Code CLI payload exceeds safe argv limits and cannot stream via stdin."""
+
+
+def _is_e2big_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` (or any exception in its cause/context chain) is an OS E2BIG error."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and cur.errno == errno.E2BIG:
+            return True
+        msg = str(cur).lower()
+        if "argument list too long" in msg:
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
+def _query_supports_stdin_stream(query_fn: Any) -> bool:
+    """Return whether ``query_fn`` accepts an ``AsyncIterable`` prompt for stdin streaming."""
+    try:
+        sig = inspect.signature(query_fn)
+    except (TypeError, ValueError):
+        return True
+    param = sig.parameters.get("prompt")
+    if param is None or param.annotation is inspect.Parameter.empty:
+        return True
+    ann = str(param.annotation)
+    return "AsyncIterable" in ann or "Any" in ann or "object" in ann
+
+
+async def _stream_user_prompt(content: str) -> AsyncIterator[dict[str, Any]]:
+    """Yield a single user message dict so ``claude_agent_sdk.query`` streams the prompt over stdin."""
+    yield {
+        "type": "user",
+        "session_id": "",
+        "message": {"role": "user", "content": content},
+        "parent_tool_use_id": None,
+    }
 
 
 class _SdkUsage(BaseModel):
@@ -424,6 +474,33 @@ class ClaudeCodeLLM(LLMInterface):
             )
             user_content += schema_instruction
 
+        # Guard against OS E2BIG (Linux MAX_ARG_STRLEN = 128 KiB per CLI argv token).
+        # `ClaudeAgentOptions.system_prompt` is passed via `--system-prompt <value>` on argv;
+        # when either prompt approaches the argv limit, fold any oversized system prompt into
+        # the user payload and stream over stdin via AsyncIterable when supported, or fail fast.
+        system_bytes = len(system_prompt.encode("utf-8"))
+        user_bytes = len(user_content.encode("utf-8"))
+        effective_system_prompt: str | None = system_prompt if system_prompt else None
+        effective_user_content = user_content
+        use_stdin_stream = False
+
+        if system_bytes > _MAX_ARGV_BYTES:
+            effective_user_content = (
+                f"<system_instructions>\n{system_prompt}\n</system_instructions>\n\n{user_content}"
+                if user_content
+                else system_prompt
+            )
+            effective_system_prompt = None
+            use_stdin_stream = True
+        elif user_bytes > _MAX_ARGV_BYTES:
+            use_stdin_stream = True
+
+        if use_stdin_stream and not _query_supports_stdin_stream(query):
+            raise ClaudeCodePayloadTooLargeError(
+                f"Claude Code prompt payload exceeds safe CLI argv limit ({_MAX_ARGV_BYTES} bytes: "
+                f"system={system_bytes}B, user={user_bytes}B) and stdin streaming is not supported"
+            )
+
         # Configure SDK options
         #
         # tools=[] is required: with `tools` left at its default (None -> full
@@ -434,7 +511,7 @@ class ClaudeCodeLLM(LLMInterface):
         # this, single-turn calls intermittently fail with "Reached maximum
         # number of turns (1)" even though the prompt itself needs no tools.
         options = ClaudeAgentOptions(
-            system_prompt=system_prompt if system_prompt else None,
+            system_prompt=effective_system_prompt,
             max_turns=1,  # Single-turn for API-style interactions
             tools=[],  # Disable built-in tools so nothing forces a ToolSearch deferral
             allowed_tools=[],  # Disable tools for standard LLM calls
@@ -468,9 +545,13 @@ class ClaudeCodeLLM(LLMInterface):
                 full_text = ""
                 sdk_usage: dict[str, Any] | None = None
 
+                prompt_input: str | AsyncIterator[dict[str, Any]] = (
+                    _stream_user_prompt(effective_user_content) if use_stdin_stream else effective_user_content
+                )
+
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.claude_code.{scope}.attempt={attempt + 1}/{max_retries + 1}")
-                    async for message in query(prompt=user_content, options=options):
+                    async for message in query(prompt=prompt_input, options=options):
                         if isinstance(message, AssistantMessage):
                             for block in message.content:
                                 if isinstance(block, TextBlock):
@@ -578,15 +659,22 @@ class ClaudeCodeLLM(LLMInterface):
                 # instead of burning quota on identical calls (#1412).
                 raise
 
-            except (ProviderContentPolicyError, ProviderRateLimitResetError):
+            except (ProviderContentPolicyError, ProviderRateLimitResetError, ClaudeCodePayloadTooLargeError):
                 # Content-policy refusal: the model declined this exact content,
                 # so every replay earns the same refusal. Raise immediately
                 # instead of spending the full retry budget on it (#3690). A
                 # subscription limit will not lift within the backoff either (#5394).
+                # Oversized CLI payloads are deterministic and non-retryable.
                 raise
 
             except Exception as e:
                 last_exception = e
+
+                # Deterministic OS E2BIG ("Argument list too long") will fail identically
+                # on every retry — fail fast with zero backoff sleep.
+                if _is_e2big_error(e):
+                    logger.error(f"Claude Code argument list too long (E2BIG); failing fast without retry: {e}")
+                    raise
 
                 # Check for authentication errors
                 error_str = str(e).lower()

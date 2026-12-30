@@ -311,18 +311,38 @@ def _done_tool_for_output_language(base: dict, language: str) -> dict:
     return tool
 
 
-def _build_done_tool_with_directives(directive_rules: list[str]) -> dict:
+def _build_done_tool_with_directives(directive_rules: list[str], *, abstain: bool = False) -> dict:
     """
     Build the done tool schema with directive compliance field.
 
-    When directives are present, adds a required field that forces the agent
-    to confirm compliance with each directive before submitting.
+    When directives are present, references the numbered rules in
+    ``## DIRECTIVES (MANDATORY)`` in the system prompt instead of repeating
+    them verbatim. When ``abstain=True``, empty abstentions may omit
+    ``directive_compliance`` or supply ``"N/A (abstained)"``, while non-empty
+    answers still require full directive compliance.
 
     Args:
         directive_rules: List of directive rule strings
+        abstain: Whether the reflect run permits empty abstentions
     """
-    # Build rules list for description
-    rules_list = "\n".join(f"  {i + 1}. {rule}" for i, rule in enumerate(directive_rules))
+    count = len(directive_rules)
+    ref_range = "Directive 1" if count == 1 else f"Directives 1-{count}"
+    if abstain:
+        compliance_description = (
+            f"Confirm your answer complies with ALL {count} directives ({ref_range}) listed in "
+            "`## DIRECTIVES (MANDATORY)` in the system prompt. "
+            "For non-empty answers, REQUIRED format: "
+            "'Directive 1: [how answer complies]. Directive 2: [how answer complies]...'. "
+            "When abstaining (answer_found=false and empty answer), omit this field or set it to 'N/A (abstained)'."
+        )
+        required_fields = ["answer", "answer_found"]
+    else:
+        compliance_description = (
+            f"REQUIRED: Confirm your answer complies with ALL {count} directives ({ref_range}) listed in "
+            "`## DIRECTIVES (MANDATORY)` in the system prompt. "
+            "Format: 'Directive 1: [how answer complies]. Directive 2: [how answer complies]...'"
+        )
+        required_fields = ["answer", "answer_found", "directive_compliance"]
 
     # Build the tool with directive compliance field
     return {
@@ -341,7 +361,7 @@ def _build_done_tool_with_directives(directive_rules: list[str]) -> dict:
                         "description": (
                             "Your response as well-formatted markdown. Use headers, lists, bold/italic, and code blocks for clarity. "
                             "NEVER include memory IDs, UUIDs, or 'Memory references' in this text - put IDs only in memory_ids array. "
-                            f"MANDATORY: Your answer MUST comply with ALL directives:\n{rules_list}"
+                            f"MANDATORY: Your answer MUST comply with ALL {count} directives ({ref_range}) listed in `## DIRECTIVES (MANDATORY)` in the system prompt."
                         ),
                     },
                     "memory_ids": {
@@ -362,10 +382,10 @@ def _build_done_tool_with_directives(directive_rules: list[str]) -> dict:
                     "answer_found": _DONE_ANSWER_FOUND_PROPERTY,
                     "directive_compliance": {
                         "type": "string",
-                        "description": f"REQUIRED: Confirm your answer complies with ALL directives. List each directive and how your answer follows it:\n{rules_list}\n\nFormat: 'Directive 1: [how answer complies]. Directive 2: [how answer complies]...'",
+                        "description": compliance_description,
                     },
                 },
-                "required": ["answer", "answer_found", "directive_compliance"],
+                "required": required_fields,
             },
         },
     }
@@ -431,6 +451,7 @@ def get_reflect_tools(
     answer_as_document: bool = False,
     llm_output_language: str | None = None,
     answer_ready: bool = False,
+    abstain: bool = False,
 ) -> list[dict]:
     """
     Get the list of tools for the reflect agent.
@@ -479,7 +500,7 @@ def get_reflect_tools(
 
     # Use directive-aware done tool if directives are present
     if directive_rules:
-        done_tool = _build_done_tool_with_directives(directive_rules)
+        done_tool = _build_done_tool_with_directives(directive_rules, abstain=abstain)
     else:
         done_tool = TOOL_DONE_ANSWER
     if answer_as_document:
