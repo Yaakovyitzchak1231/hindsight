@@ -263,3 +263,135 @@ def test_a_text_only_presenter_shows_a_memory_as_its_text_and_dates():
     assert set(shown) == {"id", "text", "fact_type", "mentioned_at", "source_fact_ids"}
     (full,) = ToolResultPresenter().present({"memories": [item]})["memories"]
     assert {"entities", "tags", "metadata", "context"} <= set(full)
+
+
+def test_chunks_already_shown_are_referenced_not_repeated():
+    presenter = ToolResultPresenter()
+    first = presenter.present(
+        {
+            "chunks": {
+                "bank_doc_0": {"chunk_text": "first chunk", "chunk_index": 0, "truncated": False},
+            }
+        }
+    )
+    assert first["chunks"] == {"c1": {"chunk_text": "first chunk"}}
+    assert "already_shown" not in first
+
+    second = presenter.present(
+        {
+            "chunks": {
+                "bank_doc_0": {"chunk_text": "first chunk", "chunk_index": 0, "truncated": False},
+                "bank_doc_1": {"chunk_text": "second chunk", "chunk_index": 1, "truncated": False},
+            }
+        }
+    )
+    assert second["chunks"] == {"c2": {"chunk_text": "second chunk"}}
+    assert second["already_shown"] == {"chunks": ["c1"]}
+
+    all_seen = presenter.present(
+        {
+            "chunks": {
+                "bank_doc_1": {"chunk_text": "second chunk", "truncated": False},
+                "bank_doc_0": {"chunk_text": "first chunk", "truncated": False},
+            }
+        }
+    )
+    assert "chunks" not in all_seen
+    assert all_seen["already_shown"] == {"chunks": ["c2", "c1"]}
+
+
+def test_empty_chunks_map_is_preserved():
+    out = ToolResultPresenter().present({"chunks": {}})
+    assert out == {"chunks": {}}
+
+
+def test_full_chunk_is_shown_after_truncated_copy_but_not_vice_versa():
+    presenter = ToolResultPresenter()
+    first = presenter.present({"chunks": {"bank_doc_0": {"chunk_text": "short...", "truncated": True}}})
+    assert first["chunks"] == {"c1": {"chunk_text": "short...", "truncated": True}}
+
+    # Repeating the same truncated copy is suppressed.
+    repeat_trunc = presenter.present({"chunks": {"bank_doc_0": {"chunk_text": "short...", "truncated": True}}})
+    assert "chunks" not in repeat_trunc
+    assert repeat_trunc["already_shown"] == {"chunks": ["c1"]}
+
+    # An untruncated copy of the same chunk ID is still shown.
+    full = presenter.present({"chunks": {"bank_doc_0": {"chunk_text": "full chunk text", "truncated": False}}})
+    assert full["chunks"] == {"c1": {"chunk_text": "full chunk text"}}
+    assert "already_shown" not in full
+
+    # Once the full chunk has been shown, a later truncated copy is suppressed.
+    later_trunc = presenter.present({"chunks": {"bank_doc_0": {"chunk_text": "short...", "truncated": True}}})
+    assert "chunks" not in later_trunc
+    assert later_trunc["already_shown"] == {"chunks": ["c1"]}
+
+
+def test_source_facts_are_deduplicated_and_empty_map_is_preserved():
+    presenter = ToolResultPresenter()
+    assert presenter.present({"source_facts": {}}) == {"source_facts": {}}
+
+    first = presenter.present(
+        {
+            "source_facts": {
+                "fact-1": {"id": "fact-1", "text": "Alice lives in Berlin"},
+            }
+        }
+    )
+    assert first["source_facts"] == {"f1": {"id": "f1", "text": "Alice lives in Berlin"}}
+    assert "already_shown" not in first
+
+    second = presenter.present(
+        {
+            "source_facts": {
+                "fact-1": {"id": "fact-1", "text": "Alice lives in Berlin"},
+                "fact-2": {"id": "fact-2", "text": "Bob works in Munich"},
+            }
+        }
+    )
+    assert second["source_facts"] == {"f2": {"id": "f2", "text": "Bob works in Munich"}}
+    assert second["already_shown"] == {"source_facts": ["f1"]}
+
+    all_seen = presenter.present(
+        {
+            "source_facts": {
+                "fact-2": {"id": "fact-2", "text": "Bob works in Munich"},
+                "fact-1": {"id": "fact-1", "text": "Alice lives in Berlin"},
+            }
+        }
+    )
+    assert "source_facts" not in all_seen
+    assert all_seen["already_shown"] == {"source_facts": ["f2", "f1"]}
+
+
+def test_memories_and_source_facts_cross_deduplicate_in_both_directions():
+    # Direction 1: memories -> source_facts
+    presenter = ToolResultPresenter()
+    first = presenter.present({"memories": [{"id": "fact-a", "text": "A"}]})
+    assert first["memories"] == [{"id": "f1", "text": "A"}]
+
+    second = presenter.present(
+        {
+            "source_facts": {
+                "fact-a": {"id": "fact-a", "text": "A"},
+                "fact-b": {"id": "fact-b", "text": "B"},
+            }
+        }
+    )
+    assert second["source_facts"] == {"f2": {"id": "f2", "text": "B"}}
+    assert second["already_shown"] == {"source_facts": ["f1"]}
+
+    # Direction 2: source_facts -> memories
+    third = presenter.present({"memories": [{"id": "fact-b", "text": "B"}, {"id": "fact-c", "text": "C"}]})
+    assert third["memories"] == [{"id": "f3", "text": "C"}]
+    assert third["already_shown"] == {"memories": ["f2"]}
+
+
+def test_non_dict_chunks_and_source_facts_are_handled_safely():
+    presenter = ToolResultPresenter()
+    first = presenter.present({"chunks": {"c-raw": "plain text"}, "source_facts": {"f-raw": "raw fact"}})
+    assert first == {"chunks": {"c1": "plain text"}, "source_facts": {"f1": "raw fact"}}
+
+    second = presenter.present({"chunks": {"c-raw": "plain text"}, "source_facts": {"f-raw": "raw fact"}})
+    assert "chunks" not in second
+    assert "source_facts" not in second
+    assert second["already_shown"] == {"chunks": ["c1"], "source_facts": ["f1"]}

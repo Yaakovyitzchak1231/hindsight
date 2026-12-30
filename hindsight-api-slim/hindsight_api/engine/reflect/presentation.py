@@ -194,12 +194,34 @@ class ToolResultPresenter:
                 if items or key not in shown:
                     out[key] = items
             elif key == "chunks" and isinstance(value, dict):
-                out[key] = {self.alias(str(cid), "c"): self._present_chunk(chunk) for cid, chunk in value.items()}
+                chunks: dict[str, Any] = {}
+                for cid, chunk in value.items():
+                    cid_str = str(cid)
+                    alias = self.alias(cid_str, "c")
+                    is_full = not bool(chunk.get("truncated")) if isinstance(chunk, dict) else True
+                    seen_key = ("chunks", cid_str, is_full)
+                    if ("chunks", cid_str, True) in self._shown or seen_key in self._shown:
+                        shown.setdefault(key, []).append(alias)
+                        continue
+                    self._shown.add(seen_key)
+                    chunks[alias] = self._present_chunk(chunk)
+                if chunks or key not in shown:
+                    out[key] = chunks
             elif key == "source_facts" and isinstance(value, dict):
-                out[key] = {
-                    self.alias(str(fid), "f"): self._present_item(fact, "memories", self.alias(str(fid), "f"))
-                    for fid, fact in value.items()
-                }
+                source_facts: dict[str, Any] = {}
+                for fid, fact in value.items():
+                    fid_str = str(fid)
+                    alias = self.alias(fid_str, "f")
+                    seen_key = ("memories", fid_str, "content" in fact if isinstance(fact, dict) else False)
+                    if seen_key in self._shown:
+                        shown.setdefault(key, []).append(alias)
+                        continue
+                    self._shown.add(seen_key)
+                    source_facts[alias] = (
+                        self._present_item(fact, "memories", alias) if isinstance(fact, dict) else fact
+                    )
+                if source_facts or key not in shown:
+                    out[key] = source_facts
             elif key == "results" and isinstance(value, list):
                 # expand's answer: the memory under the alias the model used for it (#7257).
                 out[key] = [self._present_expansion(r) if isinstance(r, dict) else r for r in value]
