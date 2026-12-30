@@ -435,3 +435,38 @@ def test_a_step_the_watcher_shortened_says_so():
     W.read_step(s, W.Step(kind="tool", id="t1", tool="Edit", input={"new_string": "x" * (W.ACTION_CAP + 50)}))
     line = (s.pending.text if s.pending else "\n".join(s.batch)).splitlines()[-1]
     assert line.endswith(W.CUT_MARK)
+
+
+def test_situation_caps_already_told_me_while_keeping_newest_and_front_sections():
+    """state.sent keeps SENT_KEPT=100 for is_repeat, while watch.situation renders only a bounded
+    recent window of ALREADY TOLD ME and keeps MY LATEST STEP, MY REQUEST, and the request file intact."""
+    s = W.WatchState()
+    prior_thoughts = [f"Prior thought #{i:03d}: " + ("detail " * 25) for i in range(W.SENT_KEPT)]
+    for i, thought in enumerate(prior_thoughts):
+        W.record_note(s, thought, [f"m-{i}"])
+    assert len(s.sent) == W.SENT_KEPT
+
+    m = W.Moment(
+        trigger="work",
+        text='agent called Edit: {"file_path": "pay/rounding.py"}',
+        recent=["agent read pay/rounding.py"],
+    )
+    goal = "Fix half-cent rounding in pay/rounding.py"
+    request_file = "/jobs/site/JOB.md:\nNever do date-only bumps."
+    ctx = W.situation(goal, m, list(s.sent), [], request_file)
+
+    assert ctx.startswith('MY LATEST STEP:\nagent called Edit: {"file_path": "pay/rounding.py"}')
+    assert f"MY REQUEST:\n{goal}" in ctx
+    assert request_file in ctx
+    assert "ALREADY TOLD ME:\n" in ctx
+
+    already_section = ctx.split("ALREADY TOLD ME:\n", 1)[1]
+    rendered_lines = already_section.splitlines()
+    assert 1 <= len(rendered_lines) <= W.SENT_CONTEXT_KEPT
+    assert len(already_section) <= W.SENT_CONTEXT_MAX_CHARS
+    # Newest thoughts are kept; oldest thoughts are dropped.
+    assert rendered_lines[-1] == prior_thoughts[-1].strip()
+    assert "Prior thought #000:" not in already_section
+    assert "Prior thought #050:" not in already_section
+    # is_repeat still sees all SENT_KEPT = 100 stored thoughts in state.sent.
+    assert W.is_repeat(s, prior_thoughts[0], ["m-new"]) == "same_words"

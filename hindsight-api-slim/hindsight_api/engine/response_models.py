@@ -754,6 +754,11 @@ class ReflectResult(BaseModel):
         default=False,
         description="True when the request allowed no answer and memory held nothing that answers it; text is empty.",
     )
+    abstain_reason: str | None = Field(
+        default=None,
+        exclude=True,
+        description="Internal: why reflect abstained early (e.g. 'same_memories'), excluded from API responses.",
+    )
     document: Any | None = Field(
         default=None,
         exclude=True,

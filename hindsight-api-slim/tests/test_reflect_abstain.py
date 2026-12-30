@@ -23,14 +23,16 @@ class _ScriptedProvider:
         self._reply = closing_echo(scripted)
         self.tool_choices: list[str] = []
         self.first_user_prompt = ""
+        self.plain_calls: list[tuple[str, str]] = []
 
     async def call_with_tools(self, *, tool_choice, messages, **_):
         self.tool_choices.append(tool_choice.function_name or tool_choice.mode.value)
         self.first_user_prompt = self.first_user_prompt or messages[1]["content"]
         return self._reply(tool_choice=tool_choice)
 
-    async def call(self, *, messages, **_):
+    async def call(self, *, messages, scope="", **_):
         """The round's query rewrite and any other plain call: echo the prompt."""
+        self.plain_calls.append((messages[0]["content"], messages[-1]["content"]))
         return LLMCallResult(content=messages[-1]["content"], usage=TokenUsage(input_tokens=1, output_tokens=1))
 
 
@@ -54,7 +56,7 @@ def _observations() -> AsyncMock:
     )
 
 
-async def _reflect(provider, *, sufficient=None, **kwargs):
+async def _reflect(provider, *, sufficient=None, prune=None, **kwargs):
     return await run_reflect_agent(
         llm_config=provider,
         bank_id="b",
@@ -71,7 +73,7 @@ async def _reflect(provider, *, sufficient=None, **kwargs):
         budget="low",
         max_iterations=4,
         evidence_is_sufficient_fn=sufficient or AsyncMock(return_value=True),
-        prune_evidence_fn=AsyncMock(side_effect=lambda q, texts: [1.0 - i / 10 for i in range(len(texts))]),
+        prune_evidence_fn=prune or AsyncMock(side_effect=lambda q, texts: [1.0 - i / 10 for i in range(len(texts))]),
         abstain=True,
         **kwargs,
     )
@@ -147,3 +149,161 @@ async def test_an_empty_done_without_abstain_still_fails():
             max_iterations=3,
             evidence_is_sufficient_fn=AsyncMock(return_value=True),
         )
+
+
+@pytest.mark.asyncio
+async def test_prior_memory_ids_short_circuits_non_stuck_abstain_before_prune_and_synthesis():
+    """A non-stuck abstain=True run whose retrieved observation and memory IDs are all in
+    prior_memory_ids abstains immediately without calling prune, sufficiency, or synthesis."""
+    provider = _ScriptedProvider([_done("Should never be synthesized.")])
+    sufficient = AsyncMock(return_value=True)
+    prune = AsyncMock(side_effect=lambda q, texts: [1.0 for _ in texts])
+    recall = AsyncMock(return_value={"memories": [{"id": "mem-1", "text": "keep 7 retries", "fact_type": "world"}]})
+
+    result = await run_reflect_agent(
+        llm_config=provider,
+        bank_id="b",
+        query="Does my change go against a recorded decision?",
+        bank_profile={"name": "T", "mission": ""},
+        search_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        read_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        search_observations_fn=_observations(),
+        recall_fn=recall,
+        expand_fn=AsyncMock(return_value={"memories": []}),
+        has_mental_models=False,
+        include_observations=True,
+        include_recall=True,
+        budget="low",
+        max_iterations=4,
+        evidence_is_sufficient_fn=sufficient,
+        prune_evidence_fn=prune,
+        abstain=True,
+        prior_memory_ids=["obs-rule", "obs-ci", "mem-1"],
+        stuck=False,
+    )
+
+    assert result.abstained is True
+    assert result.abstain_reason == "same_memories"
+    assert result.text == ""
+    assert prune.await_count == 0
+    assert sufficient.await_count == 0
+    assert provider.tool_choices == []
+    assert [tc.tool for tc in result.tool_trace] == ["search_observations", "recall"]
+
+
+@pytest.mark.asyncio
+async def test_stuck_run_with_same_prior_memory_ids_proceeds_to_synthesis():
+    """A stuck=True run (request trigger or failed tool step) bypasses the early sent_memories
+    short-circuit and still synthesizes."""
+    provider = _ScriptedProvider([_done("Corp override applies when flag starts with beta-.")])
+    sufficient = AsyncMock(return_value=True)
+    prune = AsyncMock(side_effect=lambda q, texts: [1.0 for _ in texts])
+    recall = AsyncMock(return_value={"memories": [{"id": "mem-1", "text": "keep 7 retries", "fact_type": "world"}]})
+
+    result = await run_reflect_agent(
+        llm_config=provider,
+        bank_id="b",
+        query="Does my change go against a recorded decision?",
+        bank_profile={"name": "T", "mission": ""},
+        search_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        read_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        search_observations_fn=_observations(),
+        recall_fn=recall,
+        expand_fn=AsyncMock(return_value={"memories": []}),
+        has_mental_models=False,
+        include_observations=True,
+        include_recall=True,
+        budget="low",
+        max_iterations=4,
+        evidence_is_sufficient_fn=sufficient,
+        prune_evidence_fn=prune,
+        abstain=True,
+        prior_memory_ids=["obs-rule", "obs-ci", "mem-1"],
+        stuck=True,
+    )
+
+    assert result.abstained is False
+    assert result.abstain_reason is None
+    assert "Corp override" in result.text
+    assert prune.await_count == 1
+    assert sufficient.await_count == 1
+    assert provider.tool_choices == ["done"]
+
+
+@pytest.mark.asyncio
+async def test_new_memory_id_or_empty_retrieval_does_not_early_abstain():
+    """If at least one retrieved ID is unseen, or retrieval is empty, the run does not
+    short-circuit as same_memories."""
+    provider = _ScriptedProvider([_done("New rule applies.")])
+    sufficient = AsyncMock(return_value=True)
+    prune = AsyncMock(side_effect=lambda q, texts: [1.0 for _ in texts])
+
+    result = await _reflect(
+        provider,
+        sufficient=sufficient,
+        prune=prune,
+        prior_memory_ids=["obs-rule"],  # obs-ci is unseen
+        stuck=False,
+    )
+    assert result.abstained is False
+    assert "New rule" in result.text
+    assert prune.await_count == 1
+
+    # Empty retrieval with non-empty prior_memory_ids must not falsely trigger same_memories.
+    provider_empty = _ScriptedProvider([_done("", found=False)])
+    result_empty = await run_reflect_agent(
+        llm_config=provider_empty,
+        bank_id="b",
+        query="q",
+        bank_profile={"name": "T", "mission": ""},
+        search_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        read_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        search_observations_fn=AsyncMock(return_value={"observations": []}),
+        recall_fn=AsyncMock(return_value={"memories": []}),
+        expand_fn=AsyncMock(return_value={"memories": []}),
+        has_mental_models=False,
+        include_observations=True,
+        include_recall=True,
+        budget="low",
+        max_iterations=2,
+        evidence_is_sufficient_fn=AsyncMock(return_value=True),
+        prune_evidence_fn=AsyncMock(return_value=[]),
+        abstain=True,
+        prior_memory_ids=["obs-rule"],
+        stuck=False,
+    )
+    assert result_empty.abstain_reason is None
+
+
+@pytest.mark.asyncio
+async def test_round_query_caps_context_preserving_front_sections():
+    """round_query receives a deterministically capped context that preserves MY LATEST STEP,
+    MY REQUEST, and THE FILE MY REQUEST POINTS TO while trimming ALREADY TOLD ME."""
+    from hindsight_api.engine.reflect.prompts import REFLECT_CONTEXT_MAX_CHARS, ROUND_SEARCH_QUERY_SYSTEM_PROMPT
+
+    latest_step = 'MY LATEST STEP:\nagent called Edit: {"file_path": "pay/rounding.py"}'
+    my_request = "MY REQUEST:\nFix half-cent rounding in pay/rounding.py."
+    request_file = (
+        "THE FILE MY REQUEST POINTS TO (its rules are part of my request and are current: where memory "
+        "says otherwise, the file wins and memory is out of date):\n/jobs/JOB.md:\n" + ("Rule text. " * 200)
+    )
+    already_told = "ALREADY TOLD ME:\n" + "\n".join(
+        f"Prior #{i:03d}: " + ("long prior thought " * 15) for i in range(80)
+    )
+    huge_context = "\n\n".join([latest_step, my_request, request_file, already_told])
+    assert len(huge_context) > REFLECT_CONTEXT_MAX_CHARS
+
+    provider = _ScriptedProvider([_done("ok")])
+    await _reflect(provider, context=huge_context)
+
+    round_query_prompts = [
+        content for system, content in provider.plain_calls if system == ROUND_SEARCH_QUERY_SYSTEM_PROMPT
+    ]
+    assert len(round_query_prompts) == 1
+    sent_context = round_query_prompts[0].split("\n\n## Context\n", 1)[1]
+    assert len(sent_context) <= REFLECT_CONTEXT_MAX_CHARS
+    assert latest_step in sent_context
+    assert my_request in sent_context
+    assert request_file in sent_context
+    assert "Prior #000:" not in sent_context
+    assert "Prior #079:" in sent_context

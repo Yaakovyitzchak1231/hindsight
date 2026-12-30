@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
@@ -17415,6 +17415,11 @@ class MemoryEngine(MemoryEngineInterface):
         # Apart from _operation_label, which picks the LLM and names its calls: a session's check is
         # its own operation to a validator but the same reflect to the model.
         _validator_operation: str = "reflect",
+        # Internal, never from the API: memory/observation IDs already delivered in this session
+        # and whether the caller is stuck (request or tool failure), used to abstain before synthesis
+        # when a non-stuck check retrieves only already-sent memories.
+        _prior_memory_ids: Collection[str] | None = None,
+        _stuck: bool = False,
     ) -> ReflectResult:
         """
         Reflect and formulate an answer using an agentic loop with tools.
@@ -17863,6 +17868,8 @@ class MemoryEngine(MemoryEngineInterface):
                             reflect_id=reflect_id,
                             tz=bank_timezone(resolved_reflect_config),
                             max_llm_calls=_max_llm_calls,
+                            prior_memory_ids=_prior_memory_ids,
+                            stuck=_stuck,
                         )
             except (asyncio.CancelledError, OperationCancelledError):
                 # Logged here, under this reflect's id, because the HTTP layer's
@@ -18076,6 +18083,7 @@ class MemoryEngine(MemoryEngineInterface):
             result = ReflectResult(
                 text=agent_result.text,
                 abstained=agent_result.abstained,
+                abstain_reason=agent_result.abstain_reason,
                 document=agent_result.document,
                 based_on=based_on,
                 structured_output=agent_result.structured_output,

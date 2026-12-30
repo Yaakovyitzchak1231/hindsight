@@ -49,6 +49,11 @@ _WORK_WORD = re.compile(r"[^\W_][\w'-]*")
 SET_ASIDE_KEPT = 20
 # The thoughts sent a session keeps (their words): the repeat filter reads them on every check.
 SENT_KEPT = 100
+# Rolling budget for the ALREADY TOLD ME section rendered into reflect's prompt context:
+# state.sent still keeps SENT_KEPT = 100 for watch.is_repeat, while the prompt only receives
+# the newest prior thoughts that fit within these bounds.
+SENT_CONTEXT_KEPT = 15
+SENT_CONTEXT_MAX_CHARS = 3000
 SENT_MEMORIES_KEPT = 300
 # Scheduled jobs: 8 of 37 bad notes in beta told a job what its own instruction file already said, or
 # what that file makes an exception to, because the check saw only "Read JOB.md and do what it says".
@@ -429,6 +434,24 @@ def files_line(files: list[FileChange]) -> str:
     return ", ".join(f"{f.path} (+{f.added} -{f.removed})" for f in files[:40])
 
 
+def _bound_sent_for_context(sent: list[str]) -> list[str]:
+    """Select the newest prior thoughts that fit within ``SENT_CONTEXT_KEPT`` and ``SENT_CONTEXT_MAX_CHARS``."""
+    picked: list[str] = []
+    used = 0
+    for item in reversed(sent):
+        if len(picked) >= SENT_CONTEXT_KEPT:
+            break
+        sep = 1 if picked else 0
+        if used + sep + len(item) > SENT_CONTEXT_MAX_CHARS:
+            if not picked:
+                picked.append(item[:SENT_CONTEXT_MAX_CHARS])
+            break
+        picked.append(item)
+        used += sep + len(item)
+    picked.reverse()
+    return picked
+
+
 def situation(
     goal: str,
     m: Moment,
@@ -466,7 +489,9 @@ def situation(
         if m.files:
             parts.append("FILES I CHANGED SO FAR: " + files_line(m.files))
     if sent:
-        parts.append("ALREADY TOLD ME:\n" + "\n".join(sent))
+        bounded_sent = _bound_sent_for_context(sent)
+        if bounded_sent:
+            parts.append("ALREADY TOLD ME:\n" + "\n".join(bounded_sent))
     if set_aside:
         parts.append("I SET THESE ASIDE OR ALREADY DID THEM (never raise them again):\n" + "\n".join(set_aside))
     return "\n\n".join(parts)

@@ -31,6 +31,71 @@ _FINAL_PROMPT_CONTEXT_FRACTION = 0.8
 _DEFAULT_ROLE = "You are a reflection agent that answers questions by reasoning over retrieved memories."
 _DEFAULT_FINAL_ROLE = "You are a thoughtful assistant that synthesizes answers from retrieved memories."
 
+#: Deterministic character cap for caller-supplied ``context`` in reflect prompts
+#: (``round_query``, ``build_system_prompt_for_tools``, and ``_bank_identity_section``).
+#: Large enough to keep the front of a session watcher's context (``MY LATEST STEP``,
+#: ``MY REQUEST``, and ``THE FILE MY REQUEST POINTS TO``) intact while bounding prompt growth.
+REFLECT_CONTEXT_MAX_CHARS = 12_000
+_ALREADY_TOLD_HEADER = "ALREADY TOLD ME:\n"
+_ALREADY_TOLD_SECTION_MARKER = "\n\nALREADY TOLD ME:\n"
+_SET_ASIDE_SECTION_MARKER = "\n\nI SET THESE ASIDE"
+
+
+def cap_reflect_context(context: str, max_chars: int = REFLECT_CONTEXT_MAX_CHARS) -> str:
+    """Cap caller-supplied reflect ``context`` deterministically to ``max_chars``.
+
+    When ``context`` exceeds ``max_chars``, any ``ALREADY TOLD ME`` section is trimmed
+    first (keeping the newest lines that fit, or dropping the section if the remaining
+    sections already fill the budget) so front sections such as ``MY LATEST STEP``,
+    ``MY REQUEST``, and ``THE FILE MY REQUEST POINTS TO`` stay intact. If the result
+    still exceeds ``max_chars``, it is truncated from the tail.
+    """
+    if len(context) <= max_chars:
+        return context
+
+    trimmed = context
+    start = -1
+    header = ""
+    if trimmed.startswith(_ALREADY_TOLD_HEADER):
+        start = 0
+        header = _ALREADY_TOLD_HEADER
+    else:
+        idx = trimmed.find(_ALREADY_TOLD_SECTION_MARKER)
+        if idx != -1:
+            start = idx
+            header = _ALREADY_TOLD_SECTION_MARKER
+
+    if start != -1:
+        body_start = start + len(header)
+        end = trimmed.find(_SET_ASIDE_SECTION_MARKER, body_start)
+        if end == -1:
+            end = len(trimmed)
+        before = trimmed[:start]
+        after = trimmed[end:]
+        remaining = max_chars - len(before) - len(after)
+        if remaining <= len(header):
+            trimmed = before + after
+        else:
+            body_budget = remaining - len(header)
+            lines = trimmed[body_start:end].splitlines()
+            kept: list[str] = []
+            used = 0
+            for line in reversed(lines):
+                sep = 1 if kept else 0
+                if used + sep + len(line) > body_budget:
+                    break
+                kept.append(line)
+                used += sep + len(line)
+            if kept:
+                kept.reverse()
+                trimmed = before + header + "\n".join(kept) + after
+            else:
+                trimmed = before + after
+
+    if len(trimmed) > max_chars:
+        return trimmed[:max_chars]
+    return trimmed
+
 
 def _current_datetime(tz: tzinfo = timezone.utc) -> str:
     """Return the current date and time in the bank's zone, named, for time-relative reasoning.
@@ -675,7 +740,7 @@ def build_system_prompt_for_tools(
         parts.append(disposition_line)
 
     if context:
-        parts.append(f"\n## Additional Context\n{context}")
+        parts.append(f"\n## Additional Context\n{cap_reflect_context(context)}")
 
     # Add directive reminder at the END for recency effect
     if directives:
@@ -935,7 +1000,7 @@ def _bank_identity_section(bank_profile: dict, additional_context: str | None) -
             parts.append(f"Disposition: {', '.join(traits)}")
 
     if additional_context:
-        parts.append(f"\n## Additional Context\n{additional_context}")
+        parts.append(f"\n## Additional Context\n{cap_reflect_context(additional_context)}")
     return parts
 
 

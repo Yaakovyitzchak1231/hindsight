@@ -781,3 +781,47 @@ def test_a_bank_without_directives_is_never_told_to_defer_to_them():
     directives = [{"name": "Lang", "content": "Always respond in French."}]
     assert "HIGHER PRIORITY" in build_system_prompt_for_tools(BANK, directives=directives)
     assert "follow the directive" in build_final_system_prompt(None, directives=directives)
+
+
+def test_reflect_prompts_cap_context_preserving_front_sections_and_trimming_already_told_me():
+    """Tool-call and closing synthesis prompts enforce REFLECT_CONTEXT_MAX_CHARS, trimming
+    ALREADY TOLD ME first so MY LATEST STEP, MY REQUEST, and THE FILE MY REQUEST POINTS TO
+    stay intact."""
+    from hindsight_api.engine.reflect.prompts import (
+        REFLECT_CONTEXT_MAX_CHARS,
+        build_final_prompt,
+        build_reduce_prompt,
+        cap_reflect_context,
+    )
+
+    latest_step = 'MY LATEST STEP:\nagent called Edit: {"file_path": "pay/rounding.py"}'
+    my_request = "MY REQUEST:\nFix half-cent rounding in pay/rounding.py."
+    request_file = (
+        "THE FILE MY REQUEST POINTS TO (its rules are part of my request and are current: where memory "
+        "says otherwise, the file wins and memory is out of date):\n/jobs/JOB.md:\n" + ("Keep rule X. " * 200)
+    )
+    already_told = "ALREADY TOLD ME:\n" + "\n".join(
+        f"Old thought #{i:03d}: " + ("verbose prior note " * 15) for i in range(80)
+    )
+    huge_context = "\n\n".join([latest_step, my_request, request_file, already_told])
+    assert len(huge_context) > REFLECT_CONTEXT_MAX_CHARS
+
+    capped = cap_reflect_context(huge_context)
+    assert len(capped) <= REFLECT_CONTEXT_MAX_CHARS
+    assert latest_step in capped
+    assert my_request in capped
+    assert request_file in capped
+    assert "Old thought #000:" not in capped
+    assert "Old thought #079:" in capped
+
+    tools_prompt = build_system_prompt_for_tools(BANK, context=huge_context)
+    assert "## Additional Context\n" + capped in tools_prompt
+    assert "Old thought #000:" not in tools_prompt
+
+    final_prompt = build_final_prompt("q", [], BANK, additional_context=huge_context)
+    assert "## Additional Context\n" + capped in final_prompt
+    assert "Old thought #000:" not in final_prompt
+
+    reduce_prompt = build_reduce_prompt("q", ["claim 1"], BANK, additional_context=huge_context)
+    assert "## Additional Context\n" + capped in reduce_prompt
+    assert "Old thought #000:" not in reduce_prompt
