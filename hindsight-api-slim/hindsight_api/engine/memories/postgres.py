@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -85,6 +86,14 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from .pg.entity_resolver import EntityResolver
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _SearchAndGraphResult:
+    """Combined output of dense+BM25 search and per-fact-type graph retrieval."""
+
+    semantic_bm25: dict[str, SemanticBm25Result]
+    graph_by_ft: dict[str, list]
 
 
 class PostgresMemories(MemoriesExtension):
@@ -182,7 +191,7 @@ class PostgresMemories(MemoriesExtension):
             # Resolving the retriever can lazily construct one, so only do it when the arm is on.
             retriever = get_default_graph_retriever()
 
-        async def _run_search_and_graph() -> tuple[dict[str, SemanticBm25Result], dict[str, list]]:
+        async def _run_search_and_graph() -> _SearchAndGraphResult:
             # Release the dense+BM25 connection immediately before launching per-fact-type graph
             # retrieval so this coroutine never holds a connection while awaiting nested acquires.
             async with acquire_with_retry(pool) as db_conn:
@@ -228,11 +237,22 @@ class PostgresMemories(MemoriesExtension):
                     # Timings are diagnostics for the perf harness; this path drops them.
                     return retrieved.results
 
-                # gather preserves input order, so zip back onto fact_types positionally.
-                graph_lists = await asyncio.gather(*[_run_graph(ft) for ft in fact_types])
+                # Explicit task cancellation ensures sibling graph queries release their pooled
+                # connections before an error or outer cancellation escapes (and preserves the
+                # original exception type rather than wrapping it in ExceptionGroup).
+                graph_tasks = [asyncio.create_task(_run_graph(ft)) for ft in fact_types]
+                try:
+                    # gather preserves input order, so zip back onto fact_types positionally.
+                    graph_lists = await asyncio.gather(*graph_tasks)
+                except BaseException:
+                    for task in graph_tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*graph_tasks, return_exceptions=True)
+                    raise
                 graph_res = dict(zip(fact_types, graph_lists))
 
-            return semantic_bm25_res, graph_res
+            return _SearchAndGraphResult(semantic_bm25=semantic_bm25_res, graph_by_ft=graph_res)
 
         if temporal_window is not None:
             start_date, end_date = temporal_window
@@ -255,13 +275,30 @@ class PostgresMemories(MemoriesExtension):
                         created_before=created_before,
                     )
 
-            (semantic_bm25, graph_by_ft), temporal_by_ft = await asyncio.gather(
-                _run_search_and_graph(),
-                _run_temporal(),
-            )
+            # Cancel and await any surviving arm on failure/cancellation before letting the error
+            # escape. Plain asyncio.gather leaves the other arm running after recall exits and
+            # budgeted_operation removes the operation budget, which can leak connections or raise
+            # ValueError when the surviving arm later launches graph queries. Explicit task cleanup
+            # also preserves the original exception rather than wrapping it in an ExceptionGroup.
+            search_graph_task = asyncio.create_task(_run_search_and_graph())
+            temporal_task = asyncio.create_task(_run_temporal())
+            try:
+                search_and_graph, temporal_by_ft = await asyncio.gather(
+                    search_graph_task,
+                    temporal_task,
+                )
+            except BaseException:
+                for task in (search_graph_task, temporal_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(search_graph_task, temporal_task, return_exceptions=True)
+                raise
         else:
-            semantic_bm25, graph_by_ft = await _run_search_and_graph()
+            search_and_graph = await _run_search_and_graph()
             temporal_by_ft = {}
+
+        semantic_bm25 = search_and_graph.semantic_bm25
+        graph_by_ft = search_and_graph.graph_by_ft
 
         return {
             ft: RecallArms(
