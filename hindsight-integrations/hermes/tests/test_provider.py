@@ -197,7 +197,7 @@ def test_recall_tool_queries_the_bank_and_formats_results(provider):
 def test_recall_applies_default_score_floor_and_allows_explicit_disable(provider):
     instance, fake = provider({}, client=FakeClient(recall_texts=["fact one"]))
     instance.handle_tool_call("hindsight_recall", {"query": "who am I?"})
-    assert fake.recalls[0]["min_scores"] == {"reranker": 0.25}
+    assert fake.recalls[0]["min_scores"] == {"final": 0.25}
     instance.shutdown()
 
     disabled, fake_disabled = provider({"recall_min_scores": {}}, client=FakeClient(recall_texts=["fact one"]))
@@ -216,18 +216,122 @@ def test_default_auto_recall_excludes_builtin_memory_while_tool_recall_keeps_it_
     auto_call, tool_call = fake.recalls[0], fake.recalls[1]
     assert auto_call["tag_groups"] == [{"not": {"tags": ["builtin-memory"], "match": "any_strict"}}]
     assert auto_call["max_tokens"] == 1536
-    assert auto_call["min_scores"] == {"reranker": 0.25}
+    assert auto_call["min_scores"] == {"final": 0.25}
     assert "tag_groups" not in tool_call
     instance.shutdown()
 
 
 def test_default_auto_recall_filters_results_below_default_min_scores(provider):
-    results = [("strong match", {"reranker": 0.6}), ("weak noise", {"reranker": 0.1})]
+    results = [("strong match", {"final": 0.6}), ("weak noise", {"final": 0.1})]
     instance, _ = provider({"recall_sync": True}, client=FakeClient(recall_texts=results))
     block = instance.prefetch("something")
     assert "strong match" in block
     assert "weak noise" not in block
     instance.shutdown()
+
+
+def test_default_recall_is_compatible_with_rank_based_typesafe_reranker(provider):
+    """Rank-based rerankers (typesafe/decision_model) reject min_scores.reranker with HTTP 400
+    and omit scores.reranker, publishing only scores.final. Default auto-recall and hindsight_recall
+    must both succeed and filter on final."""
+
+    class _TypesafeRerankerClient(FakeClient):
+        async def arecall(self, **kwargs):
+            min_scores = kwargs.get("min_scores") or {}
+            if "reranker" in min_scores:
+                raise RuntimeError("HTTP 400: min_scores.reranker is not supported with the 'typesafe' reranker")
+            return await super().arecall(**kwargs)
+
+    results = [
+        ("relevant memory", {"final": 0.72, "reranker": None}),
+        ("off-topic noise", {"final": 0.12, "reranker": None}),
+    ]
+    instance, fake = provider({"recall_sync": True}, client=_TypesafeRerankerClient(recall_texts=results))
+    block = instance.prefetch("relevant question")
+    assert "relevant memory" in block
+    assert "off-topic noise" not in block
+
+    tool_out = json.loads(instance.handle_tool_call("hindsight_recall", {"query": "relevant question"}))
+    assert "relevant memory" in tool_out["result"]
+    assert "off-topic noise" not in tool_out["result"]
+    assert [call["min_scores"] for call in fake.recalls] == [{"final": 0.25}] * 2
+    instance.shutdown()
+
+
+def test_builtin_memory_write_to_recall_excludes_consolidated_observations_from_auto_recall(provider):
+    """Full write -> consolidate -> recall regression test: with default observation_scopes='shared',
+    on_memory_write must still scope observations with 'builtin-memory' so auto-recall's default
+    exclusion filters them out after consolidation while hindsight_recall still finds them."""
+
+    class _ConsolidatingClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.observations: list[tuple[str, list[str]]] = []
+
+        async def aretain_batch(self, **kwargs):
+            await super().aretain_batch(**kwargs)
+            for item in kwargs.get("items", []):
+                scopes = item.get("observation_scopes")
+                tags = list(item.get("tags") or [])
+                if scopes == "shared":
+                    obs_tag_sets = [[]]
+                elif scopes == "combined" or scopes is None:
+                    obs_tag_sets = [tags]
+                elif isinstance(scopes, list):
+                    obs_tag_sets = [list(s) for s in scopes]
+                else:
+                    obs_tag_sets = [[]]
+                for obs_tags in obs_tag_sets:
+                    self.observations.append((item["content"], obs_tags))
+            return SimpleNamespace(operations=[])
+
+        async def arecall(self, **kwargs):
+            self.recalls.append(kwargs)
+            excluded: set[str] = set()
+            for group in kwargs.get("tag_groups") or []:
+                neg = group.get("not")
+                if neg and neg.get("match") == "any_strict":
+                    excluded.update(neg.get("tags") or [])
+            matched = [
+                (text, {"final": 0.85})
+                for text, obs_tags in self.observations
+                if not (excluded and any(t in excluded for t in obs_tags))
+            ]
+            return FakeRecallResponse(matched)
+
+    client = _ConsolidatingClient()
+    instance, _ = provider({"recall_sync": True}, client=client)
+    instance.on_memory_write("add", "memory", "Deploys go through Fly.io")
+    instance.handle_tool_call("hindsight_retain", {"content": "Project uses Python 3.14"})
+    # Drain the background writer thread before recalling.
+    instance._retain_queue.join()
+
+    # Consolidated observations: built-in note keeps the builtin-memory tag; regular retain is untagged (shared).
+    assert ("Deploys go through Fly.io", ["builtin-memory"]) in client.observations
+    assert ("Project uses Python 3.14", []) in client.observations
+
+    # Auto-recall excludes the built-in-derived observation, keeping only the regular observation.
+    block = instance.prefetch("how do deploys work?")
+    assert "Project uses Python 3.14" in block
+    assert "Deploys go through Fly.io" not in block
+
+    # Explicit hindsight_recall still surfaces the archived built-in observation.
+    tool_out = json.loads(instance.handle_tool_call("hindsight_recall", {"query": "how do deploys work?"}))
+    assert "Deploys go through Fly.io" in tool_out["result"]
+    assert "Project uses Python 3.14" in tool_out["result"]
+    instance.shutdown()
+
+
+def test_builtin_memory_observation_scopes_preserve_custom_scopes(provider):
+    instance_combined, fake_combined = provider({"observation_scopes": "combined"})
+    instance_combined.on_memory_write("add", "memory", "Entry one")
+    instance_combined.shutdown()
+    assert _retain_item(fake_combined)["observation_scopes"] == "combined"
+
+    instance_explicit, fake_explicit = provider({"observation_scopes": [["team"]]})
+    instance_explicit.on_memory_write("add", "memory", "Entry two")
+    instance_explicit.shutdown()
+    assert _retain_item(fake_explicit)["observation_scopes"] == [["team", "builtin-memory"]]
 
 
 def test_recall_min_scores_reaches_the_tool_and_the_prefetch(provider):
@@ -741,6 +845,17 @@ def test_retain_strategy_is_exposed_as_a_setting(provider):
     instance, _ = provider()
     keys = {option["key"] for option in instance.get_config_schema()}
     assert "retain_strategy" in keys
+
+
+def test_config_schema_defaults_match_runtime_recall_defaults(provider):
+    instance, _ = provider()
+    schema = {option["key"]: option for option in instance.get_config_schema()}
+    assert schema["recall_max_tokens"]["default"] == 1536
+    assert schema["recall_max_tokens_mode"]["default"] == "split"
+    assert json.loads(schema["recall_min_scores"]["default"]) == {"final": 0.25}
+    assert "default" not in schema["recall_exclude_tags"]
+    assert "builtin-memory" in schema["recall_exclude_tags"]["description"]
+    instance.shutdown()
 
 
 def test_version_probe_sends_plugin_user_agent(monkeypatch):

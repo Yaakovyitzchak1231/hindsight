@@ -112,7 +112,9 @@ _EXTRA_BANK_COOLDOWN = 300.0
 _TOOL_TIMEOUT = 30.0
 _DEFAULT_RECALL_MAX_TOKENS = 1536
 _DEFAULT_RECALL_MAX_TOKENS_MODE = "split"
-_DEFAULT_RECALL_MIN_SCORES: dict[str, float] = {"reranker": 0.25}
+# Use `final` (always populated, accepted by both pointwise and rank-based rerankers such as
+# `typesafe`/`decision_model`; `reranker` is rejected with HTTP 400 on rank-based rerankers).
+_DEFAULT_RECALL_MIN_SCORES: dict[str, float] = {"final": 0.25}
 _DEFAULT_AUTO_RECALL_EXCLUDE_TAGS: tuple[str, ...] = ("builtin-memory",)
 _RETAIN_CONTEXT_DEFAULT = "conversation between Hermes Agent and the User"
 # Added after every retain context, a custom one included. Without it, a reply that repeats a
@@ -1320,8 +1322,12 @@ class HindsightMemoryProvider(MemoryProvider):
             },
             {
                 "key": "recall_exclude_tags",
-                "description": "Tags to keep out of recall (comma-separated or a list): a memory carrying any of them is skipped by auto-recall and the hindsight_recall tool but stays in the bank; untagged memories are unaffected",
-                "default": "",
+                "description": (
+                    "Tags to keep out of recall (comma-separated or a list): a memory carrying any of them is skipped "
+                    "by auto-recall and the hindsight_recall tool but stays in the bank; untagged memories are "
+                    "unaffected. Unset: auto-recall excludes 'builtin-memory' by default while explicit "
+                    "hindsight_recall still searches it (set '' or [] to override)"
+                ),
             },
             {
                 "key": "reflect_tags",
@@ -1341,8 +1347,14 @@ class HindsightMemoryProvider(MemoryProvider):
             },
             {
                 "key": "recall_min_scores",
-                "description": 'Minimum relevance per score field, as a JSON object (e.g. {"reranker": 0.25}). Recall always returns up to recall_max_tokens of the best-ranked memories even when none is relevant; memories under a floor are dropped from auto-recall and the hindsight_recall tool, so an off-topic turn injects nothing. Default: no floor',
-                "default": "",
+                "description": (
+                    'Minimum relevance per score field, as a JSON object (e.g. {"final": 0.25}, {"reranker": 0.25}, '
+                    'or {"semantic": 0.5}). Recall always returns up to recall_max_tokens of the best-ranked memories '
+                    "even when none is relevant; memories under a floor are dropped from auto-recall and the "
+                    'hindsight_recall tool, so an off-topic turn injects nothing. Defaults to {"final": 0.25} '
+                    '(compatible with all rerankers); set to {} or "" to disable'
+                ),
+                "default": json.dumps(_DEFAULT_RECALL_MIN_SCORES),
             },
             {"key": "auto_recall", "description": "Automatically recall memories before each turn", "default": True},
             {
@@ -1417,12 +1429,16 @@ class HindsightMemoryProvider(MemoryProvider):
                 "description": "Context label for retained memories",
                 "default": "conversation between Hermes Agent and the User",
             },
-            {"key": "recall_max_tokens", "description": "Maximum tokens for recall results", "default": 4096},
+            {
+                "key": "recall_max_tokens",
+                "description": "Maximum tokens for recall results",
+                "default": _DEFAULT_RECALL_MAX_TOKENS,
+            },
             {
                 "key": "recall_max_tokens_mode",
-                "description": "How recall_max_tokens applies when recall searches several banks: per_bank gives each bank the full budget; split divides it evenly across the banks searched, so the total stays under recall_max_tokens",
-                "default": "per_bank",
-                "choices": ["per_bank", "split"],
+                "description": "How recall_max_tokens applies when recall searches several banks: split (default) divides it evenly across the banks searched so the total stays under recall_max_tokens; per_bank gives each bank the full budget",
+                "default": _DEFAULT_RECALL_MAX_TOKENS_MODE,
+                "choices": ["split", "per_bank"],
             },
             {
                 "key": "recall_max_input_chars",
@@ -2979,6 +2995,7 @@ class HindsightMemoryProvider(MemoryProvider):
         tags: List[str] | None = None,
         occurred_at: str | None = None,
         update_mode: str | None = None,
+        observation_scopes: Any = None,
     ) -> Dict[str, Any]:
         """Build one aretain_batch item. The server resolves occurred_start/end (incl.
         relative phrases in content) from the item timestamp: explicit occurred_at
@@ -2990,8 +3007,9 @@ class HindsightMemoryProvider(MemoryProvider):
             "timestamp": (occurred_at or "").strip() or _event_timestamp(),
         }
         merged_tags = _normalize_string_list(list(self._retain_tags) + _normalize_string_list(tags))
+        resolved_scopes = self._observation_scopes if observation_scopes is None else observation_scopes
         item.update({k: v for k, v in (("context", context), ("update_mode", update_mode)) if v is not None})
-        item.update({k: v for k, v in (("tags", merged_tags), ("observation_scopes", self._observation_scopes)) if v})
+        item.update({k: v for k, v in (("tags", merged_tags), ("observation_scopes", resolved_scopes)) if v})
         # Per-item strategy: overrides the bank default for this item only. Omitted when
         # unset so the bank keeps deciding.
         if self._retain_strategy:
@@ -3241,6 +3259,21 @@ class HindsightMemoryProvider(MemoryProvider):
             )
         )
 
+    def _builtin_memory_observation_scopes(self) -> Any:
+        """Keep the ``builtin-memory`` tag on consolidated observations from built-in memory writes.
+
+        With the default ``observation_scopes="shared"``, consolidation writes untagged observations
+        that would bypass auto-recall's default ``builtin-memory`` tag exclusion.
+        """
+        scopes = self._observation_scopes
+        if scopes == "combined":
+            return "combined"
+        if isinstance(scopes, list):
+            return [list(dict.fromkeys([*scope, "builtin-memory"])) for scope in scopes if scope] or [
+                ["builtin-memory"]
+            ]
+        return [["builtin-memory"]]
+
     def on_memory_write(self, action: str, target: str, content: str, metadata: Dict[str, Any] | None = None) -> None:
         """Retain built-in memory adds and replaces (``target``: memory | user) on the writer
         thread, so an entry the agent later prunes from the size-capped file stays in the bank.
@@ -3257,6 +3290,7 @@ class HindsightMemoryProvider(MemoryProvider):
             content,
             context=f"Hermes built-in {target} memory entry",
             tags=["builtin-memory", f"builtin-target:{target}", f"builtin-action:{action}"],
+            observation_scopes=self._builtin_memory_observation_scopes(),
         )
         bank_ids = list(self._write_bank_ids)
         self._enqueue_retain(

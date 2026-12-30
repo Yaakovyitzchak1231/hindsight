@@ -360,19 +360,19 @@ recalls everything in a chat without topics. Values are used as they are, not cl
 | `recall_budget` | `mid` | Recall thoroughness: `low` / `mid` / `high` |
 | `reflect_budget` | same as `recall_budget` | Reflect thoroughness for the `hindsight_reflect` tool and `recall_prefetch_method: reflect`: `low` / `mid` / `high`. Keep it `low` on a large bank where a `mid` reflect runs past the server's timeout, while recall stays `mid`. |
 | `recall_prefetch_method` | `recall` | Auto-recall method: `recall` (raw facts) or `reflect` (LLM synthesis) |
-| `recall_max_tokens` | `4096` | Maximum tokens for recall results |
-| `recall_max_tokens_mode` | `per_bank` | With several recall banks: `per_bank` gives each bank the full `recall_max_tokens`; `split` divides it evenly across the banks searched, so the total stays under it |
+| `recall_max_tokens` | `1536` | Maximum tokens for recall results |
+| `recall_max_tokens_mode` | `split` | With several recall banks: `split` divides `recall_max_tokens` evenly across the banks searched so the total stays under it; `per_bank` gives each bank the full `recall_max_tokens` |
 | `recall_max_input_chars` | `800` | Maximum input query length for auto-recall |
 | `recall_prompt_preamble` | — | Custom preamble for recalled memories in context |
 | `recall_query_strip_patterns` | — | Regexes, one per line (or a JSON list): lines of the incoming message that match any of them are removed from the auto-recall query before `recall_max_input_chars` is applied. Use it for boilerplate that repeats on every message, such as a provenance header, which would otherwise fill the query and make recall find nothing. If every line matches, the full message is used. The message the model sees is unchanged, and the `hindsight_recall` tool is not affected. |
 | `session_context` | — | Mental models and pages to add to the system prompt when a session starts, in the order listed: a JSON list or comma-separated text of `mental_model:<id>` or `page:<id>` (a bare id is a mental model). Each is read once per session (no LLM call, 5 s limit) and stays the same for the whole session, so prompt caching keeps working; an update shows up in the next session. One that cannot be read is skipped with a warning. In `local_embedded` mode it is skipped when the local daemon is not running yet. |
 | `recall_tags` | — | Tags to filter when searching memories: a JSON list (e.g. `["project-x", "team"]`) or comma-separated text (`"project-x, team"`). Accepts the tag placeholders. |
 | `recall_tags_match` | `any` | Tag matching mode: `any` / `all` / `any_strict` / `all_strict` |
-| `recall_exclude_tags` | — | Tags to keep out of recall (auto-recall and the `hindsight_recall` tool), as a JSON list or comma-separated text (e.g. `"draft, scratch"`). A memory carrying any of them is skipped but stays in the bank; untagged memories and other tags are unaffected. Combines with `recall_tags`; does not apply to reflect. Accepts the tag placeholders. |
+| `recall_exclude_tags` | `builtin-memory` (auto-recall) | Tags to keep out of recall (auto-recall and the `hindsight_recall` tool), as a JSON list or comma-separated text (e.g. `"draft, scratch"`). When unset, auto-recall excludes `builtin-memory` by default so built-in `MEMORY.md`/`USER.md` entries already in the system prompt are not duplicated, while explicit `hindsight_recall` tool calls still search them. Set explicitly (e.g. `""` or `[]`) to override. Combines with `recall_tags`; does not apply to reflect. Accepts the tag placeholders. |
 | `reflect_tags` | — | Tags that scope what reflect reasons over (the `hindsight_reflect` tool and `recall_prefetch_method: reflect`), as a JSON list or comma-separated text. Unset, reflect uses the whole bank; `recall_tags` does not apply to reflect. Accepts the tag placeholders. |
 | `reflect_tags_match` | `any` | Tag matching mode for `reflect_tags` |
 | `recall_types` | `observation` | Fact types surfaced by recall (both auto-recall and the `hindsight_recall` tool). Comma-separated string or JSON list. **Default narrowed to `observation` only** (see "Behavior change" below). Set to `observation,world,experience` to also include raw facts. |
-| `recall_min_scores` | — | Minimum relevance per score field, as a JSON object (e.g. `{"reranker": 0.25}` or `{"semantic": 0.5}`). Applies to both auto-recall and the `hindsight_recall` tool. See the tip below. |
+| `recall_min_scores` | `{"final": 0.25}` | Minimum relevance per score field, as a JSON object (e.g. `{"final": 0.25}`, `{"reranker": 0.25}`, or `{"semantic": 0.5}`). Applies to both auto-recall and the `hindsight_recall` tool. Defaults to `{"final": 0.25}` (compatible with all rerankers, including rank-based rerankers like `typesafe`). Set to `{}` or `""` to disable the default floor. See the tip below. |
 | `auto_recall` | `true` | Automatically recall memories before each turn |
 | `recall_cron` | `false` | Also auto-recall in scheduled (cron) runs. Off by default: Hermes starts every cron prompt with a fixed notice longer than `recall_max_input_chars`, so the recall would search for that notice instead of the job and inject unrelated memories. The `hindsight_recall` and `hindsight_reflect` tools still work in cron runs. |
 | `recall_sync` | `false` | Recall synchronously against the *current* message each turn (higher relevance, adds recall latency). Default off: recall runs in the background and is injected on the next turn. The first message of a session starts its own recall and waits up to 3s for it, since nothing ran before it; a slower server leaves that message without memory and injects the result on the next turn. |
@@ -389,16 +389,18 @@ Each recalled memory, in auto-recall and in the `hindsight_recall` tool, carries
 > Restore the broad recall with `"recall_types": "observation,world,experience"` (string or JSON list) in `~/.hermes/hindsight/config.json`. This applies to **both** auto-recall and the `hindsight_recall` tool — both read the same `recall_types` setting (the tool schema has no per-call `types` argument), so narrowing the default narrows both paths.
 
 > **Tip — `recall_min_scores` against off-topic recall.** Recall ranks, it does not judge relevance: a question
-> unrelated to anything stored still comes back with up to `recall_max_tokens` of the least-bad memories. The
-> `reranker` score separates the two cleanly — on a small bank relevant hits scored 0.7-0.97 and unrelated ones
-> 0.0-0.1 — so `"recall_min_scores": {"reranker": 0.25}` in `~/.hermes/hindsight/config.json` turns that noise
-> into an empty recall. The server only guarantees `reranker` and `final` floors; a `semantic` or `keyword` floor
-> prunes just its own retrieval arm there, and a result found by another arm still comes back with a `null` score
-> for that stage. The plugin therefore also checks every floor against the scores each result reports, and rejects
-> a result that does not report the floored stage. When no result carries a `reranker` score (the server fell back to
-> `rrf` ranking because its reranker is down), a `reranker` floor is skipped rather than rejecting everything. Check the scores on your own bank before tuning a floor: with a
-> multilingual embedding model, `{"semantic": 0.5}` separated relevant from unrelated queries better than the
-> reranker did. Unset by default, so nothing changes unless you opt in.
+> unrelated to anything stored still comes back with up to `recall_max_tokens` of the least-bad memories. By
+> default the plugin applies `"recall_min_scores": {"final": 0.25}` so low-relevance noise turns into an empty
+> recall while staying compatible with every server reranker (including rank-based rerankers such as `typesafe`,
+> which reject a `reranker` floor). The server only guarantees `reranker` and `final` floors; a `semantic` or
+> `keyword` floor prunes just its own retrieval arm there, and a result found by another arm still comes back with
+> a `null` score for that stage. The plugin therefore also checks every floor against the scores each result
+> reports, and rejects a result that does not report the floored stage. When no result carries a `reranker` score
+> (the server fell back to `rrf` ranking because its reranker is down), an explicit `reranker` floor is skipped
+> rather than rejecting everything. Check the scores on your own bank before tuning a floor: with a pointwise
+> reranker you can switch to `{"reranker": 0.25}`, and with a multilingual embedding model `{"semantic": 0.5}` may
+> separate relevant from unrelated queries better. To disable the default floor entirely, set
+> `"recall_min_scores": {}` (or `""`) in `~/.hermes/hindsight/config.json`.
 
 ### Pages
 
