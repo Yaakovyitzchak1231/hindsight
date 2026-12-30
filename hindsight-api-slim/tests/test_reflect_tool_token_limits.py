@@ -131,6 +131,9 @@ async def _capture_observation_call(engine, monkeypatch, **reflect_kwargs) -> di
         await kwargs["search_observations_fn"]("q", kwargs["tool_token_limits"].observations_max_tokens)
         return ReflectAgentResult(text="ok")
 
+    monkeypatch.setattr(
+        "hindsight_api.engine.retain.embedding_utils.generate_embeddings_batch", AsyncMock(return_value=[[0.1]])
+    )
     monkeypatch.setattr("hindsight_api.engine.memory_engine.tool_search_observations", fake_tool_search_observations)
     monkeypatch.setattr("hindsight_api.engine.memory_engine.run_reflect_agent", fake_run_reflect_agent)
 

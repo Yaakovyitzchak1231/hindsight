@@ -1977,9 +1977,9 @@ def _resolve_reranker_max_candidates(config: ConfigLike, budget: "Budget | None"
     """Map a Budget level to the cross-encoder candidate cap.
 
     Returns the per-level override (reranker_max_candidates_<level>) when it is set (> 0),
-    otherwise falls back to the flat reranker_max_candidates. The per-level values default to 0,
-    so recall behavior is unchanged until an operator sets one of the env vars. A None budget
-    falls back to MID (matches _resolve_thinking_budget).
+    otherwise falls back to the flat reranker_max_candidates. By default, Budget.LOW is capped
+    at 100 while MID and HIGH default to 0 (falling back to the flat cap); operators can tune
+    or revert any level via env vars. A None budget falls back to MID (matches _resolve_thinking_budget).
     """
     effective_budget = budget if budget is not None else Budget.MID
     per_level = {
@@ -2033,6 +2033,21 @@ _MISSING_FROM_INDEX = object()
 
 from .db_utils import acquire_with_retry, escape_like, retry_with_backoff, use_or_acquire
 from .storage import bank_storage_prefix
+
+
+def _prepare_recall_query(query: str, *, bank_id: str) -> str:
+    """Sanitize and bound a recall query to ``recall_max_query_tokens``.
+
+    Shared between ``recall_async`` and ``reflect_async``'s recall tool callbacks so
+    precomputed shared embeddings always match the exact text ``recall_async`` uses
+    for text/BM25 search and never bypass ``recall_max_query_tokens`` for embedding cost.
+    """
+    sanitized = sanitize_text(query) or ""
+    return _truncate_query_to_token_limit(
+        sanitized,
+        get_config().recall_max_query_tokens,
+        log_prefix=f"[RECALL {bank_id[:8]}] ",
+    )
 
 
 def _truncate_query_to_token_limit(query: str, max_query_tokens: int, log_prefix: str = "") -> str:
@@ -10262,26 +10277,18 @@ class MemoryEngine(MemoryEngineInterface):
         # inside _search_with_retries.
         request_context.raise_if_cancelled()
 
-        # Sanitize the query at ingress: a client may serialize a half-emoji as a
-        # lone UTF-16 surrogate, which crashes downstream logging, the embedder, and
-        # the cross-encoder tokenizer with an HTTP 500 (see issue #1875). Cleaning it
-        # here protects every sink that the query flows into.
-        query = sanitize_text(query) or ""
-
-        # Bound the query length at the engine ingress, for every caller (REST,
-        # consolidation, reflect tools, MCP tools, context extension). Consolidation
-        # recalls with the *whole fact text* as the query, so a degenerate extraction
-        # (58k words, 4 distinct) became a 54k-term OR tsquery whose evaluation blew
-        # Postgres' stack depth (SQLSTATE 54001) and wedged the bank's consolidation for
-        # a week (issue #3134). The REST handler used to reject an over-cap query with
-        # HTTP 400 instead (PR #298); that was dropped because clients cut queries by
-        # characters, and code packs enough tokens per character that a 2000-character
-        # prompt from the coding-agents plugin failed recall outright.
-        query = _truncate_query_to_token_limit(
-            query,
-            get_config().recall_max_query_tokens,
-            log_prefix=f"[RECALL {bank_id[:8]}] ",
-        )
+        # Sanitize and bound the query length at the engine ingress, for every caller (REST,
+        # consolidation, reflect tools, MCP tools, context extension). Sanitization strips
+        # lone UTF-16 surrogates that crash downstream logging, the embedder, and the
+        # cross-encoder tokenizer (issue #1875). Consolidation recalls with the *whole fact
+        # text* as the query, so a degenerate extraction (58k words, 4 distinct) became a
+        # 54k-term OR tsquery whose evaluation blew Postgres' stack depth (SQLSTATE 54001)
+        # and wedged the bank's consolidation for a week (issue #3134). The REST handler
+        # used to reject an over-cap query with HTTP 400 instead (PR #298); that was dropped
+        # because clients cut queries by characters, and code packs enough tokens per
+        # character that a 2000-character prompt from the coding-agents plugin failed recall
+        # outright.
+        query = _prepare_recall_query(query, bank_id=bank_id)
 
         # Default to all fact types if not specified
         if fact_type is None:
@@ -17435,7 +17442,9 @@ class MemoryEngine(MemoryEngineInterface):
         Args:
             bank_id: bank identifier
             query: Question to answer
-            budget: Budget level (currently unused, reserved for future)
+            budget: Budget level controlling max_iterations scaling (low=0.5x, mid=1x, high=2x;
+                defaults to Budget.LOW when None) and propagated to internal recall tools
+                (tool_search_observations and tool_recall) for thinking_budget and reranker_max_candidates.
             context: Additional context string to include in agent prompt
             max_tokens: Max tokens (currently unused, reserved for future)
             response_schema: Optional JSON Schema for structured output. When provided, a
@@ -17590,14 +17599,36 @@ class MemoryEngine(MemoryEngineInterface):
         # Create tool callbacks that acquire connections only when needed
         from .retain import embedding_utils
 
+        # Per-reflect in-flight query-embedding cache: coalesces concurrent embedder calls for
+        # identical query strings (input_type="query") across parallel tool invocations (e.g.,
+        # search_mental_models, search_observations, recall) within this reflect_async call only.
+        query_embedding_tasks: dict[str, asyncio.Task[list[float]]] = {}
+
+        async def _get_query_embedding(q: str) -> list[float]:
+            task = query_embedding_tasks.get(q)
+            if task is None:
+
+                async def _compute(text: str) -> list[float]:
+                    embeddings = await embedding_utils.generate_embeddings_batch(
+                        self.embeddings,
+                        [text],
+                        input_type="query",
+                    )
+                    return embeddings[0]
+
+                task = asyncio.create_task(_compute(q))
+                query_embedding_tasks[q] = task
+            try:
+                return await asyncio.shield(task)
+            except BaseException:
+                if query_embedding_tasks.get(q) is task and task.done():
+                    if task.cancelled() or task.exception() is not None:
+                        query_embedding_tasks.pop(q, None)
+                raise
+
         async def search_mental_models_fn(q: str, max_results: int = 5) -> dict[str, Any]:
-            # Generate embedding for the query
-            embeddings = await embedding_utils.generate_embeddings_batch(
-                self.embeddings,
-                [q],
-                input_type="query",
-            )
-            query_embedding = embeddings[0]
+            # Generate or reuse shared query embedding
+            query_embedding = await _get_query_embedding(q)
             async with backend.acquire() as conn:
                 return await tool_search_mental_models(
                     self,
@@ -17701,10 +17732,12 @@ class MemoryEngine(MemoryEngineInterface):
         )
 
         async def search_observations_fn(q: str, max_tokens: int) -> dict[str, Any]:
+            prepared_q = _prepare_recall_query(q, bank_id=bank_id)
+            query_embedding = await _get_query_embedding(prepared_q)
             return await tool_search_observations(
                 self,
                 bank_id,
-                q,
+                prepared_q,
                 request_context,
                 max_tokens=max_tokens,
                 tags=tags,
@@ -17715,6 +17748,8 @@ class MemoryEngine(MemoryEngineInterface):
                 include_entities=effective_observations_include_entities,
                 created_after=created_after,
                 created_before=created_before,
+                budget=effective_budget,
+                _query_embedding=query_embedding,
             )
 
         # Determine which tools to enable based on fact_types and exclude_mental_models
@@ -17727,10 +17762,12 @@ class MemoryEngine(MemoryEngineInterface):
         # here as defaults instead is what made #4239 invisible -- they read as live
         # while `_execute_tool` passed positionally past them.
         async def recall_fn(q: str, max_tokens: int, max_chunk_tokens: int) -> dict[str, Any]:
+            prepared_q = _prepare_recall_query(q, bank_id=bank_id)
+            query_embedding = await _get_query_embedding(prepared_q)
             return await tool_recall(
                 self,
                 bank_id,
-                q,
+                prepared_q,
                 request_context,
                 max_tokens=max_tokens,
                 tags=tags,
@@ -17745,6 +17782,8 @@ class MemoryEngine(MemoryEngineInterface):
                 # refresh would fold the documents into the bank's own knowledge.
                 include_documents=not is_refresh,
                 kb_images=kb_images,
+                budget=effective_budget,
+                _query_embedding=query_embedding,
             )
 
         async def expand_fn(memory_ids: list[str]) -> dict[str, Any]:
@@ -18121,6 +18160,9 @@ class MemoryEngine(MemoryEngineInterface):
             )
             return result
         finally:
+            for emb_task in query_embedding_tasks.values():
+                if not emb_task.done():
+                    emb_task.cancel()
             if reflect_trace_token is not None:
                 reset_trace_context(reflect_trace_token)
             if span_context:
