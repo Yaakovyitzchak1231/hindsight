@@ -552,3 +552,120 @@ def test_sync_session_turn_bounds_timeout_below_background_stall_threshold(provi
         assert sum(recorded_timeouts) + plugin._SESSION_QUEUE_FLUSH_TIMEOUT_S < 30.0
     finally:
         instance.shutdown()
+
+
+def test_session_options_propagate_full_metadata_and_lineage_tags(provider, server):
+    """First session append sends harness, source, all populated _METADATA_ATTRS, and deduplicated retain+lineage tags."""
+    config = {
+        "sessions_api": True,
+        "api_url": server.url,
+        "bank_id": "team",
+        "retain_source": "hermes-bot",
+        "retain_tags": ["env:prod", "session:sess-child", "team"],
+    }
+    instance, _ = provider(
+        config,
+        session_id="sess-child",
+        parent_session_id="sess-parent",
+        platform="slack",
+        user_id="u-42",
+        user_name="Alice",
+        chat_id="c-9",
+        chat_name="eng-general",
+        chat_type="channel",
+        thread_id="th-7",
+        agent_identity="reviewer",
+    )
+    instance.sync_turn("Hello", "Hi there.")
+    instance.shutdown()
+
+    (first,) = server.bodies
+    session = first["session"]
+    assert session["metadata"] == {
+        "harness": "hermes",
+        "source": "hermes-bot",
+        "session_id": "sess-child",
+        "platform": "slack",
+        "user_id": "u-42",
+        "user_name": "Alice",
+        "chat_id": "c-9",
+        "chat_name": "eng-general",
+        "chat_type": "channel",
+        "thread_id": "th-7",
+        "agent_identity": "reviewer",
+    }
+    assert not (set(session["metadata"]) & plugin._PER_CALL_METADATA)
+    # Deduplicated while preserving order: session:sess-child already in retain_tags is not repeated.
+    assert session["tags"] == ["env:prod", "session:sess-child", "team", "parent:sess-parent"]
+
+
+def test_session_options_omit_empty_metadata_and_self_parent_tag(provider, server):
+    """Unset/empty metadata fields, empty source, and self-parent lineage tags are omitted."""
+    config = {"sessions_api": True, "api_url": server.url, "bank_id": "team"}
+    instance, _ = provider(
+        config,
+        session_id="sess-compact",
+        parent_session_id="sess-compact",
+        user_id="u-1",
+        user_name="",
+    )
+    instance._retain_source = ""
+    instance.sync_turn("Compact me", "Compacted.")
+    instance.shutdown()
+
+    (first,) = server.bodies
+    session = first["session"]
+    assert session["metadata"] == {
+        "harness": "hermes",
+        "session_id": "sess-compact",
+        "platform": "cli",
+        "user_id": "u-1",
+    }
+    assert session["tags"] == ["session:sess-compact"]
+
+
+def test_session_options_use_kanban_tag_for_kanban_document(provider, server, monkeypatch):
+    """Kanban documents tag with kanban:<task> instead of per-session lineage tags."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "TASK-123")
+    config = {
+        "sessions_api": True,
+        "api_url": server.url,
+        "bank_id": "team",
+        "retain_kanban": True,
+        "retain_tags": ["worker"],
+    }
+    instance, _ = provider(
+        config,
+        session_id="sess-run-1",
+        parent_session_id="sess-prev",
+        agent_identity="builder",
+    )
+    instance._document_id = instance._kanban_document_id()
+    instance.sync_turn("Run task", "Done.")
+    instance.shutdown()
+
+    (first,) = server.bodies
+    assert first["session"]["tags"] == ["worker", "kanban:TASK-123"]
+
+
+def test_session_switch_refreshes_session_metadata_and_lineage_tags(provider, server):
+    """After on_session_switch, the new session sends updated session_id metadata and refreshed lineage tags."""
+    config = {
+        "sessions_api": True,
+        "api_url": server.url,
+        "bank_id": "team",
+        "retain_tags": ["project:alpha"],
+    }
+    instance, _ = provider(config, session_id="sess-1")
+    instance.sync_turn("First session", "Reply 1.")
+
+    instance.on_session_switch("sess-2", parent_session_id="sess-1")
+    instance.sync_turn("Second session", "Reply 2.")
+    instance.shutdown()
+
+    first, second = server.bodies
+    assert first["session"]["metadata"]["session_id"] == "sess-1"
+    assert first["session"]["tags"] == ["project:alpha", "session:sess-1"]
+    assert second["path"].endswith("/sessions/sess-2")
+    assert second["session"]["metadata"]["session_id"] == "sess-2"
+    assert second["session"]["tags"] == ["project:alpha", "session:sess-2", "parent:sess-1"]
