@@ -13,8 +13,11 @@ Two properties matter to callers resolving provenance (issue #3221):
   map from a dangling reference.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
+
+from .fact_budget import serialize_fact_for_budget
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,9 @@ def select_source_facts_within_budget(
     max_total_tokens: int,
     max_tokens_per_observation: int,
     count_tokens: Callable[[str], int],
+    context_by_id: Mapping[str, str | None] | None = None,
+    metadata_by_id: Mapping[str, Mapping[str, Any] | str | None] | None = None,
+    tags_by_id: Mapping[str, Sequence[str] | None] | None = None,
 ) -> SourceFactSelection:
     """Pick the source facts that fit the requested token budget.
 
@@ -48,6 +54,10 @@ def select_source_facts_within_budget(
     budget is shared, with a negative value meaning unlimited. IDs absent from
     ``text_by_id`` are skipped without counting as truncation: those rows did not
     resolve at all, which is a different condition from running out of budget.
+
+    When ``context_by_id``, ``metadata_by_id``, or ``tags_by_id`` are provided,
+    each source fact's token cost is measured on its serialized payload
+    (via :func:`~hindsight_api.engine.fact_budget.serialize_fact_for_budget`).
     """
     selected: list[str] = []
     seen: set[str] = set()
@@ -62,20 +72,31 @@ def select_source_facts_within_budget(
             seen.add(sid)
             selected.append(sid)
 
+    def _source_payload(sid: str) -> str | None:
+        text = text_by_id.get(sid)
+        if text is None:
+            return None
+        return serialize_fact_for_budget(
+            text,
+            context=context_by_id.get(sid) if context_by_id is not None else None,
+            metadata=metadata_by_id.get(sid) if metadata_by_id is not None else None,
+            tags=tags_by_id.get(sid) if tags_by_id is not None else None,
+        )
+
     if max_tokens_per_observation >= 0:
         # Per-observation capping: each observation independently selects source
         # facts up to its own budget. Observations often cite the same source, so
-        # each source's text is counted once and charged to every budget it enters.
+        # each source's payload is counted once and charged to every budget it enters.
         tokens_by_id: dict[str, int] = {}
         for sids in source_fact_ids_by_obs.values():
             obs_tokens = 0
             for sid in sids:
-                text = text_by_id.get(sid)
-                if text is None:
+                payload = _source_payload(sid)
+                if payload is None:
                     continue
                 fact_tokens = tokens_by_id.get(sid)
                 if fact_tokens is None:
-                    fact_tokens = tokens_by_id[sid] = count_tokens(text)
+                    fact_tokens = tokens_by_id[sid] = count_tokens(payload)
                 if obs_tokens + fact_tokens > max_tokens_per_observation:
                     skipped.add(sid)
                     continue
@@ -92,10 +113,10 @@ def select_source_facts_within_budget(
 
     total_tokens = 0
     for sid in source_ids_ordered:
-        text = text_by_id.get(sid)
-        if text is None:
+        payload = _source_payload(sid)
+        if payload is None:
             continue
-        fact_tokens = count_tokens(text)
+        fact_tokens = count_tokens(payload)
         if total_tokens + fact_tokens > max_total_tokens:
             skipped.add(sid)
             continue

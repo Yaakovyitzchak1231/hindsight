@@ -181,3 +181,56 @@ class TestTokenCounting:
         assert selection.ids == ["present"]
         assert selection.truncated is False
         assert counted == []
+
+
+class TestSerializedPayloadAccounting:
+    def test_global_budget_counts_context_metadata_and_tags(self):
+        """Source facts with context, metadata, or tags spend budget for those serialized fields."""
+        from hindsight_api.engine.fact_budget import serialize_fact_for_budget
+
+        texts = {"s1": "short", "s2": "short"}
+        contexts = {"s1": "detailed meeting notes from yesterday", "s2": None}
+        metadata = {"s1": {"source": "slack", "channel": "eng"}, "s2": None}
+        tags = {"s1": ["team:core", "project:alpha"], "s2": None}
+
+        s1_tokens = _count_words(
+            serialize_fact_for_budget(texts["s1"], context=contexts["s1"], metadata=metadata["s1"], tags=tags["s1"])
+        )
+        s2_tokens = _count_words(texts["s2"])
+        assert s1_tokens > s2_tokens
+
+        # Budget fits s1 + s2 by text alone (2 words), but s1's full serialized payload exceeds budget=2.
+        selection = select_source_facts_within_budget(
+            source_ids_ordered=["s1", "s2"],
+            source_fact_ids_by_obs={"obs-1": ["s1"], "obs-2": ["s2"]},
+            text_by_id=texts,
+            max_total_tokens=2,
+            max_tokens_per_observation=-1,
+            count_tokens=_count_words,
+            context_by_id=contexts,
+            metadata_by_id=metadata,
+            tags_by_id=tags,
+        )
+
+        assert selection.ids == ["s2"]
+        assert selection.truncated is True
+
+    def test_per_observation_budget_counts_context_metadata_and_tags(self):
+        """Per-observation caps also measure serialized payload tokens including metadata and tags."""
+        texts = {"s1": "ok", "s2": "ok"}
+        metadata = {"s1": {"k1": "value one", "k2": "value two"}, "s2": None}
+        tags = {"s1": ["tag:one"], "s2": None}
+
+        selection = select_source_facts_within_budget(
+            source_ids_ordered=["s1", "s2"],
+            source_fact_ids_by_obs={"obs-1": ["s1", "s2"]},
+            text_by_id=texts,
+            max_total_tokens=-1,
+            max_tokens_per_observation=2,
+            count_tokens=_count_words,
+            metadata_by_id=metadata,
+            tags_by_id=tags,
+        )
+
+        assert selection.ids == ["s2"]
+        assert selection.truncated is True

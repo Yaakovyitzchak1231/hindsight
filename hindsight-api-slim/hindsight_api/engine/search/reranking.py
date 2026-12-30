@@ -6,18 +6,19 @@ import asyncio
 import calendar
 import logging
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import numpy as np
 
 from ...config import DEFAULT_RECENCY_ALPHA
-from ..cross_encoder import RerankTimeoutError, _served_provider
+from ..cross_encoder import RerankTimeoutError, _served_outputs_probabilities, _served_provider
 from ..decision_model import DecisionEngineFor, decision_engine
 from ..prompt_utils import truncate_context_for_prompt
 from .decision_reranker import PROVIDER_NAME as DECISION_MODEL_RERANKER
 from .decision_reranker import DecisionModelReranker, DecisionRerankOptions, rerank_options, rerank_shared_context
-from .types import MergedCandidate, ScoredResult
+from .types import MergedCandidate, RetrievalResult, ScoredResult
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,194 @@ _PROOF_COUNT_ALPHA: float = 0.1  # Conservative: max ±5% for evidence strength
 _RECENCY_DECAY_FUNCTION: str = "linear"
 _RECENCY_DECAY_LINEAR_WINDOW_DAYS: float = 365.0
 _RECENCY_DECAY_HALFLIFE_DAYS: float = 90.0
+
+# Thresholds for rank-ordered near-duplicate filtering on non-decision rerankers.
+# Cosine similarity is used when stored embeddings exist for both candidates;
+# standard-library lexical Jaccard token overlap is used as fallback.
+# Cosine threshold sits above the 0.96 distinct-pair ceiling observed in
+# decision_rerank_interface.py so distinct claims are not collapsed on similarity alone.
+_DEDUP_COSINE_THRESHOLD: float = 0.97
+_DEDUP_JACCARD_THRESHOLD: float = 0.85
+_TOKEN_RE = re.compile(r"\w+(?:'\w+)*")
+_NEGATION_TOKENS: frozenset[str] = frozenset(
+    {
+        "not",
+        "no",
+        "never",
+        "none",
+        "nobody",
+        "nothing",
+        "nowhere",
+        "neither",
+        "nor",
+        "without",
+        "cannot",
+        "cant",
+        "can't",
+        "dont",
+        "don't",
+        "doesnt",
+        "doesn't",
+        "didnt",
+        "didn't",
+        "wont",
+        "won't",
+        "wouldnt",
+        "wouldn't",
+        "shouldnt",
+        "shouldn't",
+        "couldnt",
+        "couldn't",
+        "isnt",
+        "isn't",
+        "arent",
+        "aren't",
+        "wasnt",
+        "wasn't",
+        "werent",
+        "weren't",
+        "hasnt",
+        "hasn't",
+        "havent",
+        "haven't",
+        "hadnt",
+        "hadn't",
+    }
+)
+
+
+def _lexical_tokens(text: str) -> frozenset[str]:
+    return frozenset(_TOKEN_RE.findall(text.lower()))
+
+
+def _temporal_anchor(retrieval: RetrievalResult) -> str | None:
+    """Canonical UTC date/interval key for occasion comparison, or None if undated."""
+    start = retrieval.occurred_start or retrieval.event_date
+    end = retrieval.occurred_end
+    if start is None and end is None:
+        return None
+    start_s = _as_utc(start).date().isoformat() if start is not None else ""
+    end_s = _as_utc(end).date().isoformat() if end is not None else ""
+    if end_s and end_s != start_s:
+        return f"{start_s}..{end_s}"
+    return start_s or end_s
+
+
+def _normalized_context(retrieval: RetrievalResult) -> str:
+    return (retrieval.context or "").strip().lower()
+
+
+def _jaccard_similarity(tokens_a: frozenset[str], tokens_b: frozenset[str], text_a: str, text_b: str) -> float:
+    if not tokens_a and not tokens_b:
+        return 1.0 if text_a.strip().lower() == text_b.strip().lower() else 0.0
+    if not tokens_a or not tokens_b:
+        return 0.0
+    union_len = len(tokens_a | tokens_b)
+    return len(tokens_a & tokens_b) / union_len if union_len else 0.0
+
+
+def _dedup_scored_results(
+    scored_results: list[ScoredResult],
+    vectors: dict[str, np.ndarray] | None,
+) -> list[ScoredResult]:
+    """Drop lower-ranked near-duplicates within matching ``fact_type``.
+
+    Iterates in rank order (highest-ranked first). Preserves distinct occasions
+    (different non-empty temporal anchors), distinct non-empty contexts, and
+    opposing-polarity claims (negation mismatch). Remaining candidates of the
+    same ``fact_type`` are compared via cosine similarity when both have stored
+    embeddings in ``vectors``; otherwise falls back to lexical Jaccard token
+    overlap using standard-library string normalization.
+    """
+    if len(scored_results) < 2:
+        return scored_results
+
+    unit_vectors: dict[str, np.ndarray] = {}
+    if vectors:
+        for sr in scored_results:
+            vec = vectors.get(sr.id)
+            if vec is not None:
+                arr = np.asarray(vec, dtype=np.float64)
+                norm = float(np.linalg.norm(arr))
+                if norm > 0.0:
+                    unit_vectors[sr.id] = arr / norm
+
+    tokens_by_id: dict[str, frozenset[str]] = {}
+    has_negation_by_id: dict[str, bool] = {}
+    anchor_by_id: dict[str, str | None] = {}
+    context_by_id: dict[str, str] = {}
+
+    def _tokens(sr: ScoredResult) -> frozenset[str]:
+        toks = tokens_by_id.get(sr.id)
+        if toks is None:
+            toks = tokens_by_id[sr.id] = _lexical_tokens(sr.retrieval.text)
+            has_negation_by_id[sr.id] = bool(toks & _NEGATION_TOKENS)
+        return toks
+
+    def _has_negation(sr: ScoredResult) -> bool:
+        neg = has_negation_by_id.get(sr.id)
+        if neg is None:
+            _tokens(sr)
+            neg = has_negation_by_id[sr.id]
+        return neg
+
+    def _anchor(sr: ScoredResult) -> str | None:
+        if sr.id not in anchor_by_id:
+            anchor_by_id[sr.id] = _temporal_anchor(sr.retrieval)
+        return anchor_by_id[sr.id]
+
+    def _context(sr: ScoredResult) -> str:
+        ctx = context_by_id.get(sr.id)
+        if ctx is None:
+            ctx = context_by_id[sr.id] = _normalized_context(sr.retrieval)
+        return ctx
+
+    kept_by_type: dict[str, list[ScoredResult]] = {}
+    kept: list[ScoredResult] = []
+
+    for sr in scored_results:
+        fact_type = sr.retrieval.fact_type
+        peers = kept_by_type.get(fact_type)
+        is_duplicate = False
+        if peers:
+            vec_sr = unit_vectors.get(sr.id)
+            anchor_sr = _anchor(sr)
+            ctx_sr = _context(sr)
+            neg_sr = _has_negation(sr)
+            for prev in peers:
+                # Preserve distinct occasions (matching DecisionRerank.repeat_questions).
+                anchor_prev = _anchor(prev)
+                if anchor_sr and anchor_prev and anchor_sr != anchor_prev:
+                    continue
+                # Preserve distinct non-empty contexts.
+                ctx_prev = _context(prev)
+                if ctx_sr and ctx_prev and ctx_sr != ctx_prev:
+                    continue
+                # Preserve opposing-polarity claims (e.g. "likes X" vs "does not like X").
+                if neg_sr != _has_negation(prev):
+                    continue
+                vec_prev = unit_vectors.get(prev.id) if vec_sr is not None else None
+                if vec_sr is not None and vec_prev is not None:
+                    if float(np.dot(vec_sr, vec_prev)) >= _DEDUP_COSINE_THRESHOLD:
+                        is_duplicate = True
+                        break
+                else:
+                    sim = _jaccard_similarity(
+                        _tokens(sr),
+                        _tokens(prev),
+                        sr.retrieval.text,
+                        prev.retrieval.text,
+                    )
+                    if sim >= _DEDUP_JACCARD_THRESHOLD:
+                        is_duplicate = True
+                        break
+        if not is_duplicate:
+            kept.append(sr)
+            kept_by_type.setdefault(fact_type, []).append(sr)
+
+    if len(kept) != len(scored_results):
+        logger.info(f"Reranking: dedup kept {len(kept)}/{len(scored_results)} candidates")
+    return kept
 
 
 def compute_recency_decay(
@@ -407,7 +596,15 @@ class CrossEncoderReranker:
         the result names it as the provider, so recall applies the boosts its scores need.
         """
         try:
-            return await self._rerank(query, candidates, now=now, prune=prune, dedup=dedup, embeddings=embeddings)
+            return await self._rerank(
+                query,
+                candidates,
+                now=now,
+                prune=prune,
+                dedup=dedup,
+                embeddings=embeddings,
+                cancel_embeddings_on_error=self.fallback is None,
+            )
         except Exception as exc:
             if self.fallback is None:
                 raise
@@ -415,8 +612,13 @@ class CrossEncoderReranker:
                 f"Reranking: {getattr(self.cross_encoder, 'provider_name', None)} failed ({exc!r}); "
                 f"ranking with the fallback reranker"
             )
-            await self.fallback.ensure_initialized()
-            return await self.fallback.rerank(query, candidates, now=now)
+            try:
+                await self.fallback.ensure_initialized()
+                return await self.fallback.rerank(query, candidates, now=now, dedup=dedup, embeddings=embeddings)
+            except BaseException:
+                if embeddings is not None and not embeddings.done():
+                    embeddings.cancel()
+                raise
 
     async def _rerank(
         self,
@@ -426,6 +628,8 @@ class CrossEncoderReranker:
         prune: bool,
         dedup: bool,
         embeddings: asyncio.Task[dict[str, np.ndarray] | None] | None,
+        *,
+        cancel_embeddings_on_error: bool = True,
     ) -> RerankResult:
         """
         Rerank candidates using cross-encoder scores.
@@ -436,11 +640,15 @@ class CrossEncoderReranker:
             now: When the question is asked (the recall's question date), told to a decision
                 model so it can weigh how recent each candidate is. Defaults to now.
             prune: With a decision model, also drop the candidates it judges no help.
-            dedup: With a decision model, also drop a candidate repeating a better-ranked one.
-                Both are ignored by any other reranker, which only orders.
+                Ignored by non-decision rerankers.
+            dedup: Drop lower-ranked near-duplicate candidates within matching ``fact_type``.
+                Decision models use pairwise repeat questions; other rerankers use
+                stored-embedding cosine similarity with lexical fallback.
             embeddings: For dedup, the read of the candidates' stored embeddings, started
                 by the caller so it runs alongside the ranking request (see DecisionRerankOptions). It is
-                cancelled here if dedup never needs it.
+                cancelled here if dedup never needs it (unless handed off to a fallback reranker).
+            cancel_embeddings_on_error: When False, leaves ``embeddings`` alive on error so
+                ``rerank()`` can hand the in-flight prefetch to ``self.fallback``.
 
         Returns:
             Scored results sorted by cross-encoder score, and the provider that
@@ -460,7 +668,8 @@ class CrossEncoderReranker:
         shared_context = None
         pooled_context = None
         is_decision_model = getattr(self.cross_encoder, "provider_name", None) == DECISION_MODEL_RERANKER
-        prune, dedup = prune and is_decision_model, dedup and is_decision_model
+        prune = prune and is_decision_model
+        decision_dedup = dedup and is_decision_model
         if is_decision_model:
             contexts = {c.retrieval.context for c in candidates if c.retrieval.context}
             pooled_context = next(iter(contexts)) if len(contexts) == 1 else None
@@ -503,100 +712,117 @@ class CrossEncoderReranker:
         # to score (#4696); the rest keep their pre-rerank (RRF) order behind the
         # scored ones rather than the recall never returning.
         unscored: set[int] = set()
-        token = _served_provider.set(None)
-        shared_context_token = rerank_shared_context.set(shared_context)
-        options_token = rerank_options.set(
-            DecisionRerankOptions(
-                prune=prune,
-                dedup=dedup,
-                fact_types=[c.retrieval.fact_type for c in candidates],
-                ids=[c.retrieval.id for c in candidates],
-                embeddings=embeddings if dedup else None,
-            )
-        )
+        succeeded = False
         try:
-            try:
-                # The model takes 2-tuples; `pairs` is built as two-element lists.
-                scores = await self.cross_encoder.predict([(a, b) for a, b in pairs])
-            except RerankTimeoutError as exc:
-                logger.warning(f"Reranking: {exc}; ranking the remainder by RRF order")
-                unscored = {i for i, score in enumerate(exc.scores) if score is None}
-                scores = [0.0 if score is None else score for score in exc.scores]
-            served_provider = _served_provider.get()
-        finally:
-            rerank_shared_context.reset(shared_context_token)
-            rerank_options.reset(options_token)
-            if embeddings is not None and not embeddings.done():
-                embeddings.cancel()
-            _served_provider.reset(token)
-        if served_provider is None:
-            # Single-member encoders do not record one. Their provider_name is
-            # fixed for the instance, so it is not the shared failover cursor.
-            served_provider = getattr(self.cross_encoder, "provider_name", None)
-
-        # Normalize scores to [0, 1] range.
-        # External API rerankers (Cohere, Jina, llama.cpp/Qwen, etc.) return
-        # calibrated relevance_score already in [0, 1]. These are used as-is
-        # so that absolute confidence is preserved — a top candidate scoring
-        # 0.007 stays low rather than being inflated to 1.0 by rank normalization.
-        # Local models return logits (any real number) — sigmoid is appropriate.
-        import numpy as np
-
-        def _sigmoid(x: float) -> float:
-            return 1 / (1 + np.exp(-x))
-
-        if scores and min(scores) >= 0.0 and max(scores) <= 1.0:
-            # Scores already in [0, 1] — pass through to preserve absolute
-            # confidence signal from calibrated rerankers.
-            normalized_scores = list(scores)
-        else:
-            # Scores are logits (e.g. local sentence-transformers models).
-            # Sigmoid maps (-inf, +inf) to (0, 1).
-            normalized_scores = [_sigmoid(score) for score in scores]
-
-        # Create ScoredResult objects with cross-encoder scores
-        scored_results = []
-        unscored_results = []
-        for index, (candidate, raw_score, norm_score) in enumerate(zip(candidates, scores, normalized_scores)):
-            # Sanitize NaN scores (cross-encoder can return NaN for certain inputs).
-            # NaN propagates through all downstream scoring and Pydantic serializes
-            # NaN as JSON null, which breaks clients expecting numeric values.
-            raw = float(raw_score)
-            norm = float(norm_score)
-            if math.isnan(raw):
-                raw = 0.0
-            if math.isnan(norm):
-                norm = 0.0
-            if index in unscored:
-                # Score 0.0, not sigmoid(0.0)=0.5: an unscored candidate has earned no
-                # confidence, and 0.5 would sail past a min_reranker_score threshold
-                # that a genuinely weak but *scored* candidate fails.
-                raw = norm = 0.0
-            scored_result = ScoredResult(
-                candidate=candidate,
-                cross_encoder_score=raw,
-                cross_encoder_score_normalized=norm,
-                weight=norm,  # Initial weight is just cross-encoder score
+            token = _served_provider.set(None)
+            probs_token = _served_outputs_probabilities.set(None)
+            shared_context_token = rerank_shared_context.set(shared_context)
+            options_token = rerank_options.set(
+                DecisionRerankOptions(
+                    prune=prune,
+                    dedup=decision_dedup,
+                    fact_types=[c.retrieval.fact_type for c in candidates],
+                    ids=[c.retrieval.id for c in candidates],
+                    embeddings=embeddings if decision_dedup else None,
+                )
             )
-            if index in unscored:
-                unscored_results.append(scored_result)
+            try:
+                try:
+                    # The model takes 2-tuples; `pairs` is built as two-element lists.
+                    scores = await self.cross_encoder.predict([(a, b) for a, b in pairs])
+                except RerankTimeoutError as exc:
+                    logger.warning(f"Reranking: {exc}; ranking the remainder by RRF order")
+                    unscored = {i for i, score in enumerate(exc.scores) if score is None}
+                    scores = [0.0 if score is None else score for score in exc.scores]
+                    if exc.provider_name is not None:
+                        _served_provider.set(exc.provider_name)
+                    if exc.outputs_probabilities is not None:
+                        _served_outputs_probabilities.set(exc.outputs_probabilities)
+                served_provider = _served_provider.get()
+                served_outputs_probabilities = _served_outputs_probabilities.get()
+            finally:
+                rerank_shared_context.reset(shared_context_token)
+                rerank_options.reset(options_token)
+                _served_outputs_probabilities.reset(probs_token)
+                _served_provider.reset(token)
+            if served_provider is None:
+                # Single-member encoders do not record one. Their provider_name is
+                # fixed for the instance, so it is not the shared failover cursor.
+                served_provider = getattr(self.cross_encoder, "provider_name", None)
+            if served_outputs_probabilities is None:
+                served_outputs_probabilities = bool(getattr(self.cross_encoder, "outputs_probabilities", True))
+
+            # Normalize scores to [0, 1] range using the serving model's explicit
+            # score semantics rather than a batch range heuristic: calibrated API
+            # and rank-position providers pass through as-is, while raw-logit
+            # models always apply sigmoid even when all batch logits fall in [0, 1].
+            def _sigmoid(x: float) -> float:
+                return float(1 / (1 + np.exp(-x)))
+
+            if served_outputs_probabilities:
+                normalized_scores = list(scores)
             else:
-                scored_results.append(scored_result)
+                normalized_scores = [_sigmoid(score) for score in scores]
 
-        # Sort by cross-encoder score
-        scored_results.sort(key=lambda x: x.weight, reverse=True)
-        # `candidates` arrives in RRF order, so appending preserves it for the tail.
-        scored_results.extend(unscored_results)
+            # Create ScoredResult objects with cross-encoder scores
+            scored_results = []
+            unscored_results = []
+            for index, (candidate, raw_score, norm_score) in enumerate(zip(candidates, scores, normalized_scores)):
+                # Sanitize NaN scores (cross-encoder can return NaN for certain inputs).
+                # NaN propagates through all downstream scoring and Pydantic serializes
+                # NaN as JSON null, which breaks clients expecting numeric values.
+                raw = float(raw_score)
+                norm = float(norm_score)
+                if math.isnan(raw):
+                    raw = 0.0
+                if math.isnan(norm):
+                    norm = 0.0
+                if index in unscored:
+                    # Score 0.0, not sigmoid(0.0)=0.5: an unscored candidate has earned no
+                    # confidence, and 0.5 would sail past a min_reranker_score threshold
+                    # that a genuinely weak but *scored* candidate fails.
+                    raw = norm = 0.0
+                scored_result = ScoredResult(
+                    candidate=candidate,
+                    cross_encoder_score=raw,
+                    cross_encoder_score_normalized=norm,
+                    weight=norm,  # Initial weight is just cross-encoder score
+                )
+                if index in unscored:
+                    unscored_results.append(scored_result)
+                else:
+                    scored_results.append(scored_result)
 
-        if not (self.cross_encoder.prunes_candidates or prune or dedup):
+            # Sort by cross-encoder score
+            scored_results.sort(key=lambda x: x.weight, reverse=True)
+            # `candidates` arrives in RRF order, so appending preserves it for the tail.
+            scored_results.extend(unscored_results)
+
+            if self.cross_encoder.prunes_candidates or prune or decision_dedup:
+                # This backend judges relevance rather than only ordering it, and marks a
+                # candidate it would prune with a score of exactly 0.0. It cannot remove the
+                # candidate itself — predict() returns one score per pair and never sees the
+                # candidates — so acting on the verdict belongs here, where they live. The
+                # alternative is carrying junk down to the token budget, which cuts by rank
+                # and so keeps whatever is left when nothing is relevant.
+                kept = [result for result in scored_results if result.weight > 0.0]
+                logger.info(f"Reranking: reranker kept {len(kept)}/{len(scored_results)} candidates as relevant")
+                scored_results = kept
+
+            if dedup and not is_decision_model:
+                vectors: dict[str, np.ndarray] | None = None
+                if embeddings is not None:
+                    try:
+                        vectors = await embeddings
+                    except Exception as exc:
+                        logger.warning(
+                            f"Reranking: failed to read candidate embeddings for dedup ({exc!r}); "
+                            "falling back to lexical similarity"
+                        )
+                scored_results = _dedup_scored_results(scored_results, vectors)
+
+            succeeded = True
             return RerankResult(results=scored_results, provider_name=served_provider)
-
-        # This backend judges relevance rather than only ordering it, and marks a
-        # candidate it would prune with a score of exactly 0.0. It cannot remove the
-        # candidate itself — predict() returns one score per pair and never sees the
-        # candidates — so acting on the verdict belongs here, where they live. The
-        # alternative is carrying junk down to the token budget, which cuts by rank
-        # and so keeps whatever is left when nothing is relevant.
-        kept = [result for result in scored_results if result.weight > 0.0]
-        logger.info(f"Reranking: reranker kept {len(kept)}/{len(scored_results)} candidates as relevant")
-        return RerankResult(results=kept, provider_name=served_provider)
+        finally:
+            if (succeeded or cancel_embeddings_on_error) and embeddings is not None and not embeddings.done():
+                embeddings.cancel()

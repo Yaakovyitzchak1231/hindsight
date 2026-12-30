@@ -90,6 +90,9 @@ logger = logging.getLogger(__name__)
 _served_provider: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "hindsight_rerank_served_provider", default=None
 )
+_served_outputs_probabilities: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "hindsight_rerank_served_outputs_probabilities", default=None
+)
 
 # Providers whose score is a candidate's rank position within one pool, not a
 # relevance score for the pair: the top candidate is 1.0 on every recall however
@@ -114,10 +117,20 @@ class RerankTimeoutError(Exception):
     so a mis-sized local model degrades the ordering instead of never returning.
     """
 
-    def __init__(self, scores: list[float | None], timeout: float, model_name: str):
+    def __init__(
+        self,
+        scores: list[float | None],
+        timeout: float,
+        model_name: str,
+        *,
+        outputs_probabilities: bool | None = None,
+        provider_name: str | None = None,
+    ):
         self.scores = scores
         self.timeout = timeout
         self.model_name = model_name
+        self.outputs_probabilities = outputs_probabilities
+        self.provider_name = provider_name
         scored = sum(1 for score in scores if score is not None)
         super().__init__(
             f"Reranker {model_name!r} exhausted its {timeout:g}s budget after scoring {scored}/{len(scores)} candidates"
@@ -208,6 +221,10 @@ class CrossEncoderModel(ABC):
     # traces each decision-model request it makes instead.
     traces_calls: bool = True
 
+    # Whether predict() returns calibrated probabilities / rank-position scores already
+    # in [0, 1] (True) or raw unbounded logits that require sigmoid normalization (False).
+    outputs_probabilities: bool = True
+
     async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         """
         Score query-document pairs for relevance, retrying transient failures.
@@ -272,6 +289,8 @@ class LocalSTCrossEncoder(CrossEncoderModel):
 
     Uses a dedicated thread pool to limit concurrent CPU-bound work.
     """
+
+    outputs_probabilities: bool = False
 
     # Shared executor across all instances (one model loaded anyway)
     _executor: ThreadPoolExecutor | None = None
@@ -485,7 +504,13 @@ class LocalSTCrossEncoder(CrossEncoderModel):
                 if cancelled is not None and cancelled.is_set():
                     raise asyncio.CancelledError()
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise RerankTimeoutError(scores, self.timeout, self.model_name)
+                    raise RerankTimeoutError(
+                        scores,
+                        self.timeout,
+                        self.model_name,
+                        outputs_probabilities=self.outputs_probabilities,
+                        provider_name=self.provider_name,
+                    )
                 batch = order[start : start + self.batch_size]
                 batch_pairs = [pairs[i] for i in batch]
                 batch_scores = self._model.predict(batch_pairs, batch_size=self.batch_size, show_progress_bar=False)
@@ -528,6 +553,8 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
     Requests are made in parallel with configurable batch size and max concurrency (backpressure).
     Uses a GLOBAL semaphore to limit concurrent requests across ALL recall operations.
     """
+
+    outputs_probabilities: bool = True
 
     # Global semaphore shared across all instances and calls to prevent thundering herd
     _global_semaphore: CrossLoopSemaphore | None = None
@@ -878,6 +905,8 @@ class CohereCrossEncoder(CrossEncoderModel):
     Supports rerank-english-v3.0 and rerank-multilingual-v3.0 models.
     """
 
+    outputs_probabilities: bool = True
+
     def __init__(
         self,
         api_key: str,
@@ -1016,6 +1045,7 @@ class ZeroEntropyCrossEncoder(CrossEncoderModel):
 
     DEFAULT_BASE_URL = DEFAULT_ZEROENTROPY_BASE_URL
     RERANK_PATH = "/v1/models/rerank"
+    outputs_probabilities: bool = True
 
     def __init__(
         self,
@@ -1058,6 +1088,7 @@ class SiliconFlowCrossEncoder(CrossEncoderModel):
     """
 
     RERANK_PATH = "/rerank"
+    outputs_probabilities: bool = True
 
     def __init__(
         self,
@@ -1120,6 +1151,8 @@ class NvidiaCrossEncoder(CrossEncoderModel):
     fine: each is a per-pair score, so they compare across batches and calls, and
     recall's sigmoid normalization maps them into 0..1.
     """
+
+    outputs_probabilities: bool = False
 
     def __init__(
         self,
@@ -1217,6 +1250,7 @@ class RRFPassthroughCrossEncoder(CrossEncoderModel):
     """
 
     traces_calls = False  # no model call to trace
+    outputs_probabilities: bool = True
 
     def __init__(self):
         """Initialize RRF passthrough cross-encoder."""
@@ -1258,6 +1292,8 @@ class FlashRankCrossEncoder(CrossEncoderModel):
     - rank-T5-flan: Best zero-shot, ~110MB
     - ms-marco-MultiBERT-L-12: Multi-lingual, ~150MB
     """
+
+    outputs_probabilities: bool = True
 
     # Shared executor for CPU-bound reranking
     _executor: ThreadPoolExecutor | None = None
@@ -1455,6 +1491,7 @@ class OnnxCrossEncoder(CrossEncoderModel):
     # Shared executor across instances: its worker count is what caps concurrent passes.
     _executor: ThreadPoolExecutor | None = None
     _max_concurrent: int = DEFAULT_RERANKER_ONNX_MAX_CONCURRENT
+    outputs_probabilities: bool = False
 
     def __init__(
         self,
@@ -1580,7 +1617,13 @@ class OnnxCrossEncoder(CrossEncoderModel):
             if cancelled is not None and cancelled.is_set():
                 raise asyncio.CancelledError()
             if deadline is not None and time.monotonic() >= deadline:
-                raise RerankTimeoutError(scores, self.timeout, self.model_path or self.model_id)
+                raise RerankTimeoutError(
+                    scores,
+                    self.timeout,
+                    self.model_path or self.model_id,
+                    outputs_probabilities=self.outputs_probabilities,
+                    provider_name=self.provider_name,
+                )
             window = order[start : start + self.batch_size]
             batch = self._score_batch([pairs[i] for i in window])
             for index, score in zip(window, batch, strict=True):
@@ -1654,6 +1697,8 @@ class LiteLLMCrossEncoder(CrossEncoderModel):
     - AWS Bedrock - prefix with bedrock/
     - Voyage AI - prefix with voyage/
     """
+
+    outputs_probabilities: bool = True
 
     def __init__(
         self,
@@ -1761,6 +1806,8 @@ class LiteLLMSDKCrossEncoder(CrossEncoderModel):
     - together_ai/Salesforce/Llama-Rank-V1
     - huggingface/BAAI/bge-reranker-v2-m3
     """
+
+    outputs_probabilities: bool = True
 
     def __init__(
         self,
@@ -1871,6 +1918,7 @@ class JinaMLXCrossEncoder(CrossEncoderModel):
     """
 
     HF_REPO_ID = "jinaai/jina-reranker-v3-mlx"
+    outputs_probabilities: bool = True
 
     def __init__(self, model_path: str | None = None):
         """
@@ -2003,6 +2051,8 @@ class GoogleCrossEncoder(CrossEncoderModel):
 
     Max 200 records per API request. Location is always "global".
     """
+
+    outputs_probabilities: bool = True
 
     MAX_RECORDS_PER_REQUEST = 200
     API_BASE = "https://discoveryengine.googleapis.com/v1"
@@ -2232,6 +2282,8 @@ class AlibabaCloudCrossEncoder(CrossEncoderModel):
     See: https://help.aliyun.com/zh/model-studio/text-rerank-api
     """
 
+    outputs_probabilities: bool = True
+
     def __init__(
         self,
         api_key: str,
@@ -2316,6 +2368,11 @@ class MultiCrossEncoder(CrossEncoderModel):
     def primary_provider_name(self) -> str:
         return self._members[0].provider_name
 
+    @property
+    def outputs_probabilities(self) -> bool:
+        """Whether the member that last served a request outputs calibrated probabilities."""
+        return bool(getattr(self._members[self._active], "outputs_probabilities", True))
+
     async def _initialize_member(self, index: int) -> None:
         """Initialize one member, off the event loop when it loads a model in-process."""
         member = self._members[index]
@@ -2369,6 +2426,13 @@ class MultiCrossEncoder(CrossEncoderModel):
                 if len(scores) != len(pairs):
                     raise RuntimeError(f"returned {len(scores)} scores for {len(pairs)} pairs")
             except Exception as e:  # noqa: BLE001 - re-raised below if no member answers
+                if isinstance(e, RerankTimeoutError):
+                    # Preserve the timed-out member's score semantics and provider name so
+                    # callers handling partial timeout scores do not fall back to _active.
+                    if e.outputs_probabilities is None:
+                        e.outputs_probabilities = bool(getattr(member, "outputs_probabilities", True))
+                    if e.provider_name is None:
+                        e.provider_name = member.provider_name
                 last_exc = e
                 self._benched_until[index] = time.monotonic() + self.MEMBER_COOLDOWN_SECONDS
                 remaining = len(order) - position - 1
@@ -2392,9 +2456,15 @@ class MultiCrossEncoder(CrossEncoderModel):
             # Record the member for this task before returning. A later read of
             # provider_name follows _active and can name a different request.
             _served_provider.set(member.provider_name)
+            _served_outputs_probabilities.set(bool(getattr(member, "outputs_probabilities", True)))
             return scores
         # All members failed; surface the last error (loop ran at least once).
         assert last_exc is not None
+        if isinstance(last_exc, RerankTimeoutError):
+            if last_exc.provider_name is not None:
+                _served_provider.set(last_exc.provider_name)
+            if last_exc.outputs_probabilities is not None:
+                _served_outputs_probabilities.set(last_exc.outputs_probabilities)
         raise last_exc
 
 

@@ -39,16 +39,16 @@ def _make_candidates(n: int) -> list[MergedCandidate]:
     return candidates
 
 
-def _make_cross_encoder(predict_return: list[float]):
+def _make_cross_encoder(predict_return: list[float], *, outputs_probabilities: bool = True):
     """Return a fake cross-encoder whose `predict` is an AsyncMock."""
     ce = AsyncMock()
     ce.predict = AsyncMock(return_value=predict_return)
     ce.provider_name = "local"
     ce.initialize = AsyncMock()
     # Set explicitly: an AsyncMock answers every unset attribute with a truthy Mock,
-    # so leaving this out would make the fake claim it prunes and silently drop any
-    # candidate scoring 0.0.
+    # so leaving these out would make the fake claim it prunes or outputs probabilities.
     ce.prunes_candidates = False
+    ce.outputs_probabilities = outputs_probabilities
     return ce
 
 
@@ -100,9 +100,9 @@ async def test_low_confidence_scores_preserved():
 
 @pytest.mark.asyncio
 async def test_sigmoid_normalization_for_logits():
-    """When scores are outside [0, 1] (logits), sigmoid normalization is used."""
+    """When outputs_probabilities is False (raw logits), sigmoid normalization is used."""
     raw_scores = [2.0, -1.0, 0.0]
-    ce = _make_cross_encoder(raw_scores)
+    ce = _make_cross_encoder(raw_scores, outputs_probabilities=False)
     reranker = CrossEncoderReranker(cross_encoder=ce)
     reranker._initialized = True
 
@@ -259,3 +259,254 @@ async def test_rerank_timeout_keeps_unscored_candidates_in_rrf_order():
     # min_reranker_score threshold excludes them instead of ranking them mid-field.
     assert [r.weight for r in results[2:]] == [0.0, 0.0, 0.0]
     assert [r.cross_encoder_score_normalized for r in results[2:]] == [0.0, 0.0, 0.0]
+
+
+def test_outputs_probabilities_declarations_on_all_providers():
+    """Raw-logit models declare outputs_probabilities=False; calibrated/rank providers declare True."""
+    from hindsight_api.engine.cross_encoder import (
+        AlibabaCloudCrossEncoder,
+        CohereCrossEncoder,
+        FlashRankCrossEncoder,
+        GoogleCrossEncoder,
+        JinaMLXCrossEncoder,
+        LiteLLMCrossEncoder,
+        LiteLLMSDKCrossEncoder,
+        LocalSTCrossEncoder,
+        NvidiaCrossEncoder,
+        OnnxCrossEncoder,
+        RemoteTEICrossEncoder,
+        RRFPassthroughCrossEncoder,
+        SiliconFlowCrossEncoder,
+        ZeroEntropyCrossEncoder,
+    )
+    from hindsight_api.engine.search.decision_reranker import DecisionModelReranker, ListwiseDecisionReranker
+    from hindsight_api.engine.shared_models import SharedLocalCrossEncoder
+
+    for cls in (LocalSTCrossEncoder, OnnxCrossEncoder, NvidiaCrossEncoder, SharedLocalCrossEncoder):
+        assert cls.outputs_probabilities is False, f"{cls.__name__} must declare outputs_probabilities=False"
+
+    for cls in (
+        CohereCrossEncoder,
+        RemoteTEICrossEncoder,
+        ZeroEntropyCrossEncoder,
+        SiliconFlowCrossEncoder,
+        FlashRankCrossEncoder,
+        LiteLLMCrossEncoder,
+        LiteLLMSDKCrossEncoder,
+        JinaMLXCrossEncoder,
+        GoogleCrossEncoder,
+        AlibabaCloudCrossEncoder,
+        RRFPassthroughCrossEncoder,
+        DecisionModelReranker,
+        ListwiseDecisionReranker,
+    ):
+        assert cls.outputs_probabilities is True, f"{cls.__name__} must declare outputs_probabilities=True"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_cls_name", ["LocalSTCrossEncoder", "OnnxCrossEncoder", "NvidiaCrossEncoder"])
+async def test_raw_logit_providers_apply_sigmoid_even_when_all_logits_in_unit_interval(provider_cls_name: str):
+    """Raw-logit models must apply sigmoid even when every score in the batch happens to be in [0.0, 1.0]."""
+    import math
+
+    from hindsight_api.engine import cross_encoder as ce_mod
+
+    cls = getattr(ce_mod, provider_cls_name)
+    encoder = object.__new__(cls)
+    raw_scores = [0.1, 0.5, 0.9]
+    encoder.predict = AsyncMock(return_value=raw_scores)
+
+    reranker = CrossEncoderReranker(cross_encoder=encoder)
+    reranker._initialized = True
+
+    results = (await reranker.rerank("test query", _make_candidates(3))).results
+    expected = sorted([1.0 / (1.0 + math.exp(-s)) for s in raw_scores], reverse=True)
+    for res, exp in zip(results, expected):
+        assert res.cross_encoder_score_normalized == pytest.approx(exp, rel=1e-6)
+        assert res.cross_encoder_score_normalized != pytest.approx(res.cross_encoder_score)
+
+
+@pytest.mark.asyncio
+async def test_calibrated_provider_passes_unit_interval_scores_through_unchanged():
+    """Calibrated providers with outputs_probabilities=True must not sigmoid-transform [0, 1] scores."""
+    from hindsight_api.engine.cross_encoder import CohereCrossEncoder
+
+    encoder = object.__new__(CohereCrossEncoder)
+    raw_scores = [0.1, 0.5, 0.9]
+    encoder.predict = AsyncMock(return_value=raw_scores)
+
+    reranker = CrossEncoderReranker(cross_encoder=encoder)
+    reranker._initialized = True
+
+    results = (await reranker.rerank("test query", _make_candidates(3))).results
+    assert [r.cross_encoder_score_normalized for r in results] == pytest.approx([0.9, 0.5, 0.1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("primary_probs", "fallback_probs"),
+    [
+        (False, True),
+        (True, False),
+    ],
+)
+async def test_multi_cross_encoder_failover_propagates_serving_member_normalization(
+    primary_probs: bool, fallback_probs: bool
+):
+    """MultiCrossEncoder applies the serving member's outputs_probabilities rule after failover."""
+    import math
+
+    from hindsight_api.engine.cross_encoder import CrossEncoderModel, MultiCrossEncoder
+
+    class _FailingPrimary(CrossEncoderModel):
+        outputs_probabilities = primary_probs
+
+        @property
+        def provider_name(self) -> str:
+            return "primary"
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            raise RuntimeError("primary unavailable")
+
+    class _HealthyFallback(CrossEncoderModel):
+        outputs_probabilities = fallback_probs
+
+        @property
+        def provider_name(self) -> str:
+            return "fallback"
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            return [0.2, 0.8]
+
+    chain = MultiCrossEncoder([_FailingPrimary(), _HealthyFallback()])
+    reranker = CrossEncoderReranker(cross_encoder=chain)
+    reranker._initialized = True
+
+    res = await reranker.rerank("q", _make_candidates(2))
+    assert res.provider_name == "fallback"
+    if fallback_probs:
+        expected = [0.8, 0.2]
+    else:
+        expected = [1.0 / (1.0 + math.exp(-0.8)), 1.0 / (1.0 + math.exp(-0.2))]
+    assert [r.cross_encoder_score_normalized for r in res.results] == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_multi_cross_encoder_propagates_per_request_outputs_probabilities():
+    """Concurrent requests served by different members each apply their own member's normalization rule."""
+    import asyncio
+    import math
+
+    from hindsight_api.engine.cross_encoder import CrossEncoderModel, MultiCrossEncoder
+
+    first_scored = asyncio.Event()
+    second_scored = asyncio.Event()
+
+    class _LogitPrimary(CrossEncoderModel):
+        outputs_probabilities = False
+
+        @property
+        def provider_name(self) -> str:
+            return "local"
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            if pairs[0][0] == "fallback":
+                raise RuntimeError("member down")
+            return [0.5] * len(pairs)
+
+    class _CalibratedFallback(CrossEncoderModel):
+        outputs_probabilities = True
+
+        @property
+        def provider_name(self) -> str:
+            return "cohere"
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            return [0.5] * len(pairs)
+
+    class _InterleavedChain(MultiCrossEncoder):
+        MEMBER_COOLDOWN_SECONDS = 0.0
+
+        async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            scores = await super().predict(pairs)
+            if pairs[0][0] == "primary":
+                first_scored.set()
+                await second_scored.wait()
+            else:
+                second_scored.set()
+            return scores
+
+    chain = _InterleavedChain([_LogitPrimary(), _CalibratedFallback()])
+    reranker = CrossEncoderReranker(cross_encoder=chain)
+
+    async def second_rerank() -> RerankResult:
+        await first_scored.wait()
+        return await reranker.rerank("fallback", _make_candidates(1))
+
+    primary_res, fallback_res = await asyncio.wait_for(
+        asyncio.gather(reranker.rerank("primary", _make_candidates(1)), second_rerank()), timeout=5
+    )
+    assert primary_res.provider_name == "local"
+    assert primary_res.results[0].cross_encoder_score_normalized == pytest.approx(1.0 / (1.0 + math.exp(-0.5)))
+    assert fallback_res.provider_name == "cohere"
+    assert fallback_res.results[0].cross_encoder_score_normalized == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_multi_cross_encoder_timeout_uses_timed_out_members_score_format():
+    """If a probability primary fails and a raw-logit fallback times out with partial scores,
+    the partial logits must be sigmoid-normalized rather than inheriting the primary's format."""
+    import math
+
+    from hindsight_api.engine.cross_encoder import CrossEncoderModel, MultiCrossEncoder
+
+    class _FailingProbPrimary(CrossEncoderModel):
+        outputs_probabilities = True
+
+        @property
+        def provider_name(self) -> str:
+            return "cohere"
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            raise RuntimeError("primary outage")
+
+    class _TimingOutLogitFallback(CrossEncoderModel):
+        outputs_probabilities = False
+
+        @property
+        def provider_name(self) -> str:
+            return "local"
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            raise RerankTimeoutError([-2.0, 3.0, None], timeout=1.0, model_name="local-bge")
+
+    chain = MultiCrossEncoder([_FailingProbPrimary(), _TimingOutLogitFallback()])
+    reranker = CrossEncoderReranker(cross_encoder=chain)
+    reranker._initialized = True
+
+    res = await reranker.rerank("q", _make_candidates(3))
+    assert res.provider_name == "local"
+    # Partial logits must be sigmoid-normalized into (0, 1), never left as -2.0 / 3.0.
+    assert [r.cross_encoder_score_normalized for r in res.results] == pytest.approx(
+        [1.0 / (1.0 + math.exp(-3.0)), 1.0 / (1.0 + math.exp(2.0)), 0.0],
+        rel=1e-6,
+    )
+    assert all(0.0 <= r.cross_encoder_score_normalized <= 1.0 for r in res.results)

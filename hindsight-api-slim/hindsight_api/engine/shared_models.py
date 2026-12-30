@@ -398,6 +398,8 @@ class SharedLocalCrossEncoder(CrossEncoderModel):
     ``predict``); the server only scores pairs.
     """
 
+    outputs_probabilities: bool = False
+
     def __init__(self, local: LocalSTCrossEncoder):
         self._local = local
         spec = SharedModelSpec(
