@@ -564,8 +564,15 @@ async def retrieve_temporal_combined_sql(
         for ft, rows in pool_by_ft.items()
     }
 
-    # Process each fact type (spreading needs to stay per fact type due to link filtering)
+    # Initialize independent per-fact-type spreading state so each fact type keeps its exact
+    # budget, batch_size frontier slice, visited set, best-path deduplication, and scoring.
     results_by_ft: dict[str, list[RetrievalResult]] = {}
+    visited_by_ft: dict[str, set[str]] = {}
+    node_scores_by_ft: dict[str, dict[str, tuple[float, float]]] = {}
+    frontier_by_ft: dict[str, list[str]] = {}
+    budget_remaining_by_ft: dict[str, int] = {}
+    iteration_by_ft: dict[str, int] = {}
+    active_fts: list[str] = []
 
     for ft in fact_types:
         ft_entry_points = entries_by_ft.get(ft, [])
@@ -573,20 +580,9 @@ async def retrieve_temporal_combined_sql(
             results_by_ft[ft] = []
             continue
 
-        results = []
-        visited = set()
-        node_scores = {}
-
-        def propagated_temporal(link_row: Any, scores: dict[str, tuple[float, float]] = node_scores) -> float:
-            """The temporal score a link carries from its source to its target.
-
-            The source's own temporal score decayed by one hop, scaled by the link's stored
-            weight and by how much its relation says about temporal succession. `scores` is
-            bound as a default so the closure keeps this fact_type's dict (B023).
-            """
-            _, parent_temporal_score = scores.get(str(link_row["from_unit_id"]), (0.5, 0.5))
-            boost = _CAUSAL_BOOST.get(link_row["link_type"], 1.0)
-            return parent_temporal_score * link_row["weight"] * boost * _TEMPORAL_DECAY
+        results: list[RetrievalResult] = []
+        visited: set[str] = set()
+        node_scores: dict[str, tuple[float, float]] = {}
 
         # Process entry points
         for ep in ft_entry_points:
@@ -604,81 +600,131 @@ async def retrieve_temporal_combined_sql(
             results.append(ep_result)
             node_scores[unit_id] = (ep["similarity"], 1.0)
 
-        # Spreading through temporal links (same as single-fact-type version)
-        frontier = list(node_scores.keys())
-        budget_remaining = budget - len(ft_entry_points)
-        batch_size = 20
-        # Per-source neighbor limit: lets the planner use the composite index
-        # (from_unit_id, link_type, weight DESC) with early termination, avoiding
-        # a full scan of all links from all source nodes before sorting.
-        per_source_limit = 10
-        # Safety cap on BFS iterations to prevent runaway spreading in dense graphs.
-        max_iterations = 5
-        iteration = 0
+        results_by_ft[ft] = results
+        visited_by_ft[ft] = visited
+        node_scores_by_ft[ft] = node_scores
+        frontier_by_ft[ft] = list(node_scores.keys())
+        budget_remaining_by_ft[ft] = budget - len(ft_entry_points)
+        iteration_by_ft[ft] = 0
+        active_fts.append(ft)
 
-        # Build tags clause for spreading (use param 7 since 1-6 are used)
-        spreading_tags_clause = build_tags_where_clause_simple(tags, 7, table_alias="mu.", match=tags_match)
-        spreading_groups_param_start = 7 + (1 if tags else 0)
-        built = build_tag_groups_where_clause(tag_groups, spreading_groups_param_start, table_alias="mu.")
-        spreading_groups_clause = built.sql
-        spreading_groups_params = built.params
-        # The window has to be repeated here, not just on the entry-point query
-        # above: spreading walks temporal/causal links outward, so an in-window
-        # entry point would otherwise pull out-of-window neighbours into results.
-        spreading_window = UpdatedWindow(
-            after=created_after,
-            before=created_before,
-            first_param_index=spreading_groups_param_start + len(spreading_groups_params),
+    # Spreading through temporal links in lockstep across all active fact types:
+    # one paired-unnest LATERAL query per BFS hop instead of up to max_iterations per fact type.
+    batch_size = 20
+    # Per-source neighbor limit: lets the planner use the composite index
+    # (from_unit_id, link_type, weight DESC) with early termination, avoiding
+    # a full scan of all links from all source nodes before sorting.
+    per_source_limit = 10
+    # Safety cap on BFS iterations to prevent runaway spreading in dense graphs.
+    max_iterations = 5
+
+    # Build tags clause for spreading (use param 7 since 1-6 are used)
+    spreading_tags_clause = build_tags_where_clause_simple(tags, 7, table_alias="mu.", match=tags_match)
+    spreading_groups_param_start = 7 + (1 if tags else 0)
+    built = build_tag_groups_where_clause(tag_groups, spreading_groups_param_start, table_alias="mu.")
+    spreading_groups_clause = built.sql
+    spreading_groups_params = built.params
+    # The window has to be repeated here, not just on the entry-point query
+    # above: spreading walks temporal/causal links outward, so an in-window
+    # entry point would otherwise pull out-of-window neighbours into results.
+    spreading_window = UpdatedWindow(
+        after=created_after,
+        before=created_before,
+        first_param_index=spreading_groups_param_start + len(spreading_groups_params),
+    )
+
+    # Multi-hop temporal spreading expands a batch of seed ids with
+    # ``FROM unnest($2::uuid[], $3::text[])``, which has no Oracle equivalent. On backends
+    # without unnest, skip the spread: the temporal entry points are still
+    # returned above, and the semantic/keyword/graph retrievers cover the rest.
+    supports_unnest = getattr(conn, "backend_type", "postgresql") != "oracle"
+
+    def propagated_temporal(link_row: Any, scores: dict[str, tuple[float, float]]) -> float:
+        """The temporal score a link carries from its source to its target.
+
+        The source's own temporal score decayed by one hop, scaled by the link's stored
+        weight and by how much its relation says about temporal succession.
+        """
+        _, parent_temporal_score = scores.get(str(link_row["from_unit_id"]), (0.5, 0.5))
+        boost = _CAUSAL_BOOST.get(link_row["link_type"], 1.0)
+        return parent_temporal_score * link_row["weight"] * boost * _TEMPORAL_DECAY
+
+    while supports_unnest:
+        hop_fts = [
+            ft
+            for ft in active_fts
+            if frontier_by_ft[ft] and budget_remaining_by_ft[ft] > 0 and iteration_by_ft[ft] < max_iterations
+        ]
+        if not hop_fts:
+            break
+
+        batch_ids: list[str] = []
+        batch_fact_types: list[str] = []
+        for ft in hop_fts:
+            iteration_by_ft[ft] += 1
+            ft_batch = frontier_by_ft[ft][:batch_size]
+            frontier_by_ft[ft] = frontier_by_ft[ft][batch_size:]
+            batch_ids.extend(ft_batch)
+            batch_fact_types.extend([ft] * len(ft_batch))
+
+        # $1=query_emb, $2=batch_ids, $3=batch_fact_types, $4=threshold, $5=per_source_limit, $6=bank_id, $7=tags, $M+=tag_groups
+        spreading_params: list[Any] = [
+            query_emb_str,
+            batch_ids,
+            batch_fact_types,
+            semantic_threshold,
+            per_source_limit,
+            bank_id,
+        ]
+        if tags:
+            spreading_params.append(tags)
+        spreading_params.extend(spreading_groups_params)
+        spreading_params.extend(spreading_window.params)
+
+        # LATERAL join: for each (from_unit_id, src_fact_type) pair, fetch top-K neighbors by
+        # weight using the existing idx_memory_links_from_type_weight index with early-exit semantics.
+        # This avoids scanning all temporal links from all source nodes before sorting while
+        # batching all active fact types into one round-trip per hop.
+        # bank_id on memory_units lets the planner use idx_memory_units_bank_fact_type.
+        neighbors = await conn.fetch(
+            f"""
+            SELECT src.from_unit_id, mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start, mu.occurred_end, mu.mentioned_at, mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.metadata, mu.proof_count,
+                   l.weight, l.link_type,
+                   1 - (mu.embedding <=> $1::vector) AS similarity
+            FROM unnest($2::uuid[], $3::text[]) AS src(from_unit_id, src_fact_type)
+            CROSS JOIN LATERAL (
+                SELECT ml.to_unit_id, ml.weight, ml.link_type
+                FROM {fq_table("memory_links")} ml
+                WHERE ml.from_unit_id = src.from_unit_id
+                  AND ml.link_type IN ('temporal', 'causes', 'caused_by', 'enables', 'prevents')
+                  AND ml.weight >= 0.1
+                ORDER BY ml.weight DESC
+                LIMIT $5
+            ) l
+            JOIN {fq_table("memory_units")} mu ON mu.id = l.to_unit_id
+            WHERE mu.bank_id = $6
+              AND mu.fact_type = src.src_fact_type
+              AND mu.embedding IS NOT NULL
+              AND (1 - (mu.embedding <=> $1::vector)) >= $4
+              {spreading_tags_clause}
+              {spreading_groups_clause}
+              {spreading_window.clause("mu")}
+            """,
+            *spreading_params,
         )
 
-        # Multi-hop temporal spreading expands a batch of seed ids with
-        # ``FROM unnest($2::uuid[])``, which has no Oracle equivalent. On backends
-        # without unnest, skip the spread: the temporal entry points are still
-        # returned above, and the semantic/keyword/graph retrievers cover the rest.
-        supports_unnest = getattr(conn, "backend_type", "postgresql") != "oracle"
+        neighbors_by_ft: dict[str, list[Any]] = {ft: [] for ft in hop_fts}
+        for n in neighbors:
+            nft = n["fact_type"]
+            if nft in neighbors_by_ft:
+                neighbors_by_ft[nft].append(n)
 
-        while frontier and budget_remaining > 0 and iteration < max_iterations and supports_unnest:
-            iteration += 1
-            batch_ids = frontier[:batch_size]
-            frontier = frontier[batch_size:]
-
-            # $1=query_emb, $2=batch_ids, $3=fact_type, $4=threshold, $5=per_source_limit, $6=bank_id, $7=tags, $M+=tag_groups
-            spreading_params = [query_emb_str, batch_ids, ft, semantic_threshold, per_source_limit, bank_id]
-            if tags:
-                spreading_params.append(tags)
-            spreading_params.extend(spreading_groups_params)
-            spreading_params.extend(spreading_window.params)
-
-            # LATERAL join: for each source node, fetch top-K neighbors by weight using
-            # the existing idx_memory_links_from_type_weight index with early-exit semantics.
-            # This avoids scanning all temporal links from all source nodes before sorting.
-            # bank_id on memory_units lets the planner use idx_memory_units_bank_fact_type.
-            neighbors = await conn.fetch(
-                f"""
-                SELECT src.from_unit_id, mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start, mu.occurred_end, mu.mentioned_at, mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.metadata, mu.proof_count,
-                       l.weight, l.link_type,
-                       1 - (mu.embedding <=> $1::vector) AS similarity
-                FROM unnest($2::uuid[]) AS src(from_unit_id)
-                CROSS JOIN LATERAL (
-                    SELECT ml.to_unit_id, ml.weight, ml.link_type
-                    FROM {fq_table("memory_links")} ml
-                    WHERE ml.from_unit_id = src.from_unit_id
-                      AND ml.link_type IN ('temporal', 'causes', 'caused_by', 'enables', 'prevents')
-                      AND ml.weight >= 0.1
-                    ORDER BY ml.weight DESC
-                    LIMIT $5
-                ) l
-                JOIN {fq_table("memory_units")} mu ON mu.id = l.to_unit_id
-                WHERE mu.bank_id = $6
-                  AND mu.fact_type = $3
-                  AND mu.embedding IS NOT NULL
-                  AND (1 - (mu.embedding <=> $1::vector)) >= $4
-                  {spreading_tags_clause}
-                  {spreading_groups_clause}
-                  {spreading_window.clause("mu")}
-                """,
-                *spreading_params,
-            )
+        for ft in hop_fts:
+            visited = visited_by_ft[ft]
+            node_scores = node_scores_by_ft[ft]
+            results = results_by_ft[ft]
+            frontier = frontier_by_ft[ft]
+            budget_remaining = budget_remaining_by_ft[ft]
 
             # Several eligible links can reach the same target (e.g. a `temporal` and a
             # `caused_by` edge from the same source). Keep the strongest path per target
@@ -688,17 +734,23 @@ async def retrieve_temporal_combined_sql(
             # plan. Ranking on the propagated part alone is enough: the target's own date
             # proximity is identical across its rows, so it cannot change which row wins.
             best_by_target: dict[str, Any] = {}
-            for n in neighbors:
+            for n in neighbors_by_ft[ft]:
                 neighbor_id = str(n["id"])
                 if neighbor_id in visited:
                     continue
                 incumbent = best_by_target.get(neighbor_id)
-                if incumbent is None or propagated_temporal(n) > propagated_temporal(incumbent):
+                if incumbent is None or propagated_temporal(n, node_scores) > propagated_temporal(
+                    incumbent, node_scores
+                ):
                     best_by_target[neighbor_id] = n
 
             # Strongest path first, so the `budget_remaining <= 0` cutoff below drops the
             # weakest targets rather than whichever ones the planner happened to return last.
-            ranked_targets = sorted(best_by_target.items(), key=lambda kv: propagated_temporal(kv[1]), reverse=True)
+            ranked_targets = sorted(
+                best_by_target.items(),
+                key=lambda kv: propagated_temporal(kv[1], node_scores),
+                reverse=True,
+            )
             for neighbor_id, n in ranked_targets:
                 visited.add(neighbor_id)
                 budget_remaining -= 1
@@ -707,7 +759,7 @@ async def retrieve_temporal_combined_sql(
                 if neighbor_temporal_proximity is None:
                     neighbor_temporal_proximity = 0.3
 
-                combined_temporal = max(neighbor_temporal_proximity, propagated_temporal(n))
+                combined_temporal = max(neighbor_temporal_proximity, propagated_temporal(n, node_scores))
 
                 neighbor_result = RetrievalResult.from_db_row(dict(n))
                 neighbor_result.temporal_score = combined_temporal
@@ -721,6 +773,6 @@ async def retrieve_temporal_combined_sql(
                 if budget_remaining <= 0:
                     break
 
-        results_by_ft[ft] = results
+            budget_remaining_by_ft[ft] = budget_remaining
 
     return results_by_ft
