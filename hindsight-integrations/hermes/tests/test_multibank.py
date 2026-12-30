@@ -703,8 +703,23 @@ def _recalled_max_tokens(cfg: dict) -> dict:
     return seen
 
 
-def test_every_bank_gets_the_full_token_budget_by_default():
+def test_token_budget_is_split_across_banks_by_default():
     cfg = {"bank_id": "primary", "recall_additional_banks": ["a", "b"], "recall_max_tokens": 900}
+    assert _recalled_max_tokens(cfg) == {"primary": 300, "a": 300, "b": 300}
+
+
+def test_default_token_budget_splits_1536_across_banks():
+    cfg = {"bank_id": "primary", "recall_additional_banks": ["a", "b"]}
+    assert _recalled_max_tokens(cfg) == {"primary": 512, "a": 512, "b": 512}
+
+
+def test_per_bank_mode_gives_every_bank_the_full_token_budget():
+    cfg = {
+        "bank_id": "primary",
+        "recall_additional_banks": ["a", "b"],
+        "recall_max_tokens": 900,
+        "recall_max_tokens_mode": "per_bank",
+    }
     assert _recalled_max_tokens(cfg) == {"primary": 900, "a": 900, "b": 900}
 
 
