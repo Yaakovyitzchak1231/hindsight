@@ -1081,7 +1081,12 @@ async def _run_reflect_agent_inner(
                 # to the next member before the re-asks below spend this one again (#7313).
                 # When abstain=True, a valid abstention (answer_found=False or empty answer)
                 # is usable and must not escalate to fallback.
-                accept_reply=lambda reply: _closing_done_usable(reply, answer_as_document, abstain=abstain),
+                accept_reply=lambda reply: _closing_done_usable(
+                    reply,
+                    answer_as_document,
+                    abstain=abstain,
+                    require_directive_compliance=bool(directive_rules),
+                ),
             )
         except (OperationCancelledError, ReflectLLMCallLimitError):
             raise
@@ -1154,14 +1159,30 @@ async def _run_reflect_agent_inner(
                 and empty_answers < _MAX_EMPTY_ANSWER_REASKS
                 and not (call_cap is not None and call_cap.spent)
             ):
-                missing = _missing_done_answer(closing, reply.finish_reason, answer_as_document, abstain=abstain)
+                missing = _missing_done_answer(
+                    closing,
+                    reply.finish_reason,
+                    answer_as_document,
+                    abstain=abstain,
+                    require_directive_compliance=bool(directive_rules),
+                )
                 if missing:
                     empty_answers += 1
-                    logger.warning(f"[REFLECT {reflect_id}] closing done carried no answer; asking once more")
+                    if "directive_compliance" in missing:
+                        logger.warning(
+                            f"[REFLECT {reflect_id}] closing done omitted directive_compliance; asking once more"
+                        )
+                        reask_prefix = (
+                            "Your done() call was missing directive compliance confirmation, "
+                            "so it was discarded. Call done() again: "
+                        )
+                    else:
+                        logger.warning(f"[REFLECT {reflect_id}] closing done carried no answer; asking once more")
+                        reask_prefix = "Your done() call carried no answer, so it was discarded. Call done() again: "
                     feedback = _document_rejection_messages(
                         closing,
                         [missing],
-                        "Your done() call carried no answer, so it was discarded. Call done() again: ",
+                        reask_prefix,
                     )
                     continue
             if reply is None or closing is None:
@@ -1179,8 +1200,10 @@ async def _run_reflect_agent_inner(
                         "answering through the standalone synthesis prompt"
                     )
                 return await _forced_final_synthesis(iterations_completed)
-            if abstain and _says_nothing(closing.arguments):
-                return _abstained(iterations_completed)
+            # Note: valid abstentions were already handled above using decoded `closing_args`.
+            # Do NOT check raw `closing.arguments` here: an undecodable `{"_raw": ...}` payload
+            # has no `answer`/`markdown` keys and would falsely look empty instead of reaching
+            # document rejection below.
             try:
                 return await _process_done_tool(
                     closing.model_copy(
@@ -1819,14 +1842,26 @@ async def _run_reflect_agent_inner(
             # A document (a page refresh) still goes through the closing step: the page update
             # merges only the facts the answer cites, and the free turn's done cited fewer of them
             # (a Q2 count lost two of four new customers on the refresh-pages eval, hq-count-billing).
-            if abstain and _says_nothing(done_call.arguments):
-                return _abstained(iteration + 1)
-            # A done with no answer in it goes there too, where it is asked for once more.
+            if abstain:
+                try:
+                    done_args = _done_arguments(done_call, result.finish_reason)
+                except DocumentSectionsInvalidError:
+                    done_args = None
+                if done_args is not None and _says_nothing(done_args):
+                    return _abstained(iteration + 1)
+            # A done with no answer (or missing required directive_compliance) goes to _finish,
+            # where it is asked for once more.
             if (
                 not decision_orchestrated
                 or decision_model_failed
                 or answer_as_document
-                or _missing_done_answer(done_call, result.finish_reason, answer_as_document, abstain=abstain)
+                or _missing_done_answer(
+                    done_call,
+                    result.finish_reason,
+                    answer_as_document,
+                    abstain=abstain,
+                    require_directive_compliance=bool(directive_rules),
+                )
             ):
                 return await (_forced_final_synthesis if compacted else _finish)(iteration + 1)
 
@@ -2722,15 +2757,23 @@ def _done_arguments(done_call: "LLMToolCall", finish_reason: str | None) -> dict
 
 
 def _missing_done_answer(
-    done_call: "LLMToolCall", finish_reason: str | None, as_document: bool, *, abstain: bool = False
+    done_call: "LLMToolCall",
+    finish_reason: str | None,
+    as_document: bool,
+    *,
+    abstain: bool = False,
+    require_directive_compliance: bool = False,
 ) -> str | None:
-    """Why ``done`` holds no answer, in words the model can fix; ``None`` if it holds one.
+    """Why ``done`` holds no answer (or lacks required directive confirmation), in words the model
+    can fix; ``None`` if valid.
 
     The same reading ``_process_done_tool`` makes. A reply no schema held can leave the answer out:
     gpt-oss answered a forced ``done`` with ``answer_ready``'s lone ``answer_found`` (#6520). A payload
     that does not parse is not this case: its own re-ask handles it (``_done_arguments``).
     When ``abstain=True``, an empty/not-found ``done`` where ``_says_nothing`` is true is a valid
-    abstention rather than a missing answer.
+    abstention rather than a missing answer, and may omit ``directive_compliance``. Non-empty
+    answered replies still require ``directive_compliance`` whenever ``require_directive_compliance``
+    is True.
     """
     try:
         args = _done_arguments(done_call, finish_reason)
@@ -2738,6 +2781,17 @@ def _missing_done_answer(
         return None
     text = args.get("markdown") if isinstance(args.get("markdown"), str) else args.get("answer")
     if isinstance(text, str) and text.strip():
+        if require_directive_compliance and not (abstain and _says_nothing(args)):
+            compliance = args.get("directive_compliance")
+            if (
+                not isinstance(compliance, str)
+                or not compliance.strip()
+                or compliance.strip().lower() == "n/a (abstained)"
+            ):
+                return (
+                    "the call is missing `directive_compliance`: confirm how your answer complies "
+                    "with ALL directives listed in `## DIRECTIVES (MANDATORY)`"
+                )
         return None
     if abstain and _says_nothing(args):
         return None
@@ -2745,7 +2799,13 @@ def _missing_done_answer(
     return f"the call has no `{field}`: write the full answer in `{field}`, not only `answer_found`"
 
 
-def _closing_done_usable(reply: "LLMToolCallResult", as_document: bool, *, abstain: bool = False) -> bool:
+def _closing_done_usable(
+    reply: "LLMToolCallResult",
+    as_document: bool,
+    *,
+    abstain: bool = False,
+    require_directive_compliance: bool = False,
+) -> bool:
     """Whether the closing step's reply names a ``done`` whose payload decodes and holds an answer.
 
     The same tests ``_finish`` applies before it re-asks; a fallback chain uses it
@@ -2758,7 +2818,16 @@ def _closing_done_usable(reply: "LLMToolCallResult", as_document: bool, *, absta
         _done_arguments(done_call, reply.finish_reason)
     except DocumentSectionsInvalidError:
         return False
-    return _missing_done_answer(done_call, reply.finish_reason, as_document, abstain=abstain) is None
+    return (
+        _missing_done_answer(
+            done_call,
+            reply.finish_reason,
+            as_document,
+            abstain=abstain,
+            require_directive_compliance=require_directive_compliance,
+        )
+        is None
+    )
 
 
 #: Upper bound on how many ids one of done's id fields may cite. Grammar-compiling

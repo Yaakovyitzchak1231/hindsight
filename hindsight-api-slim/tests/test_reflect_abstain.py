@@ -275,3 +275,68 @@ def test_closing_done_usable_and_missing_done_answer_abstain_gating():
 
     # A valid markdown document must not be treated as saying nothing.
     assert _says_nothing({"markdown": "# Title\n\nBody", "answer_found": True}) is False
+
+
+@pytest.mark.asyncio
+async def test_abstain_malformed_raw_closing_reply_triggers_document_rejection_not_abstention():
+    """When _done_arguments fails to parse a malformed _raw payload under abstain=True,
+    _finish must NOT turn the parse error into an empty abstention — it must reject and re-ask."""
+    from hindsight_api.engine.reflect.agent import DocumentSectionsInvalidError
+
+    search_obs = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="s1", name="search_observations", arguments={"query": "q"})],
+        finish_reason="tool_calls",
+    )
+    ready = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="r1", name="answer_ready", arguments={"answer_found": True})],
+        finish_reason="tool_calls",
+    )
+    malformed = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="d1", name="done", arguments={"_raw": "{unterminated json"})],
+        finish_reason="stop",
+    )
+    valid_reask = _done("Recovered answer after parse rejection.", found=True)
+
+    # Case 1: malformed closing reply is rejected and re-asked; valid second reply succeeds.
+    provider = _ChainMember([search_obs, ready, malformed, valid_reask])
+    result = await run_reflect_agent(
+        llm_config=provider,
+        bank_id="b",
+        query="What is the rule?",
+        bank_profile={"name": "T", "mission": ""},
+        search_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        read_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        search_observations_fn=_observations(),
+        recall_fn=AsyncMock(return_value={"memories": []}),
+        expand_fn=AsyncMock(return_value={"memories": []}),
+        has_mental_models=False,
+        include_observations=True,
+        include_recall=False,
+        budget="low",
+        max_iterations=3,
+        abstain=True,
+    )
+    assert result.abstained is False
+    assert result.text == "Recovered answer after parse rejection."
+    assert provider.tool_calls_made.count("done") == 2
+
+    # Case 2: persistently malformed closing replies raise DocumentSectionsInvalidError instead of abstaining.
+    always_malformed = _ChainMember([search_obs, ready, malformed])
+    with pytest.raises(DocumentSectionsInvalidError):
+        await run_reflect_agent(
+            llm_config=always_malformed,
+            bank_id="b",
+            query="What is the rule?",
+            bank_profile={"name": "T", "mission": ""},
+            search_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+            read_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+            search_observations_fn=_observations(),
+            recall_fn=AsyncMock(return_value={"memories": []}),
+            expand_fn=AsyncMock(return_value={"memories": []}),
+            has_mental_models=False,
+            include_observations=True,
+            include_recall=False,
+            budget="low",
+            max_iterations=3,
+            abstain=True,
+        )

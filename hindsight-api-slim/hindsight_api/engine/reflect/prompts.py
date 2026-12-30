@@ -9,10 +9,12 @@ The reflect agent uses hierarchical retrieval:
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
-from typing import Any
+from typing import Any, TypeVar
+
+from pydantic import BaseModel
 
 from ..prompt_utils import default_language_section, output_language_directive
 from ..response_models import DispositionTraits
@@ -79,39 +81,82 @@ _MANDATORY_DIRECTIVE_KEYWORDS = (
 )
 
 
-def _is_mandatory_directive(directive: dict[str, Any]) -> bool:
+class DirectiveEntry(BaseModel):
+    """Typed representation of a bank directive passed to reflect prompt helpers."""
+
+    name: str = ""
+    content: str = ""
+    always_include: bool = False
+    mandatory: bool = False
+    priority: str = ""
+    scope: str = ""
+    tags: tuple[str, ...] = ()
+
+    @classmethod
+    def from_raw(cls, directive: "DirectiveEntry | Mapping[str, Any]") -> "DirectiveEntry":
+        """Parse a directive mapping at the helper boundary into a typed model."""
+        if isinstance(directive, cls):
+            return directive
+        raw_tags = directive.get("tags")
+        tags = tuple(str(t) for t in raw_tags) if isinstance(raw_tags, (list, tuple, set, frozenset)) else ()
+        return cls(
+            name=str(directive.get("name") or ""),
+            content=str(directive.get("content") or ""),
+            always_include=bool(directive.get("always_include", False)),
+            mandatory=bool(directive.get("mandatory", False)),
+            priority=str(directive.get("priority") or ""),
+            scope=str(directive.get("scope") or ""),
+            tags=tags,
+        )
+
+
+_DirectiveInputT = TypeVar("_DirectiveInputT", DirectiveEntry, dict[str, Any])
+
+
+@dataclass(frozen=True, order=True)
+class _DirectiveScore:
+    """Sort key ranking optional directives by query relevance (descending) then original index."""
+
+    neg_overlap: int
+    index: int
+
+
+@dataclass(frozen=True)
+class _IndexedDirective:
+    """Internal container tracking an optional directive's original position, typed entry, and length."""
+
+    index: int
+    entry: DirectiveEntry
+    rule_len: int
+
+
+def _is_mandatory_directive(directive: DirectiveEntry) -> bool:
     """Return True if a directive is a global safety or mandatory behavioral rule."""
-    if directive.get("always_include") or directive.get("mandatory"):
+    if directive.always_include or directive.mandatory:
         return True
-    priority = str(directive.get("priority", "")).strip().lower()
-    if priority in {"high", "critical", "mandatory"}:
+    if directive.priority.strip().lower() in {"high", "critical", "mandatory"}:
         return True
-    scope = str(directive.get("scope", "")).strip().lower()
-    if scope in _MANDATORY_DIRECTIVE_TAGS:
+    if directive.scope.strip().lower() in _MANDATORY_DIRECTIVE_TAGS:
         return True
-    tags = directive.get("tags")
-    if isinstance(tags, (list, tuple, set, frozenset)):
-        if any(str(t).strip().lower() in _MANDATORY_DIRECTIVE_TAGS for t in tags):
-            return True
-    text = f"{directive.get('name', '')} {directive.get('content', '')}".lower()
+    if any(t.strip().lower() in _MANDATORY_DIRECTIVE_TAGS for t in directive.tags):
+        return True
+    text = f"{directive.name} {directive.content}".lower()
     return any(kw in text for kw in _MANDATORY_DIRECTIVE_KEYWORDS)
 
 
-def _directive_rule_text(directive: dict[str, Any]) -> str:
-    """Format a single directive dict as its rendered rule string, or '' if empty."""
-    name = directive.get("name", "")
-    content = directive.get("content", "")
-    if not content:
+def _directive_rule_text(directive: DirectiveEntry) -> str:
+    """Format a single typed directive as its rendered rule string, or '' if empty."""
+    if not directive.content:
         return ""
-    return f"**{name}**: {content}" if name else content
+    return f"**{directive.name}**: {directive.content}" if directive.name else directive.content
 
 
 def select_directives(
-    directives: list[dict[str, Any]],
+    directives: Sequence[_DirectiveInputT],
     *,
     max_chars: int | None = None,
     query: str | None = None,
-) -> list[dict[str, Any]]:
+) -> list[_DirectiveInputT]:
     """Select directives within an optional character budget while always keeping safety/mandatory rules.
 
     When ``max_chars`` is ``None`` (the default), all directives are returned unchanged in their
@@ -125,18 +170,18 @@ def select_directives(
     if not directives or max_chars is None:
         return list(directives)
 
-    indexed = list(enumerate(directives))
     mandatory_indices: list[int] = []
-    optional_items: list[tuple[int, dict[str, Any], int]] = []
+    optional_items: list[_IndexedDirective] = []
     used_chars = 0
 
-    for idx, d in indexed:
-        rule_len = len(_directive_rule_text(d))
-        if _is_mandatory_directive(d):
+    for idx, raw_directive in enumerate(directives):
+        entry = DirectiveEntry.from_raw(raw_directive)
+        rule_len = len(_directive_rule_text(entry))
+        if _is_mandatory_directive(entry):
             mandatory_indices.append(idx)
             used_chars += rule_len
         else:
-            optional_items.append((idx, d, rule_len))
+            optional_items.append(_IndexedDirective(index=idx, entry=entry, rule_len=rule_len))
 
     remaining_budget = max(0, max_chars - used_chars)
     selected_indices: set[int] = set(mandatory_indices)
@@ -145,36 +190,35 @@ def select_directives(
         query_tokens = set(_DIRECTIVE_TOKEN_RE.findall(query.lower())) if query else set()
         if query_tokens:
 
-            def _score(item: tuple[int, dict[str, Any], int]) -> tuple[int, int]:
-                idx, d, _ = item
-                text = f"{d.get('name', '')} {d.get('content', '')}".lower()
+            def _score(item: _IndexedDirective) -> _DirectiveScore:
+                text = f"{item.entry.name} {item.entry.content}".lower()
                 tokens = set(_DIRECTIVE_TOKEN_RE.findall(text))
-                return (-len(tokens & query_tokens), idx)
+                return _DirectiveScore(neg_overlap=-len(tokens & query_tokens), index=item.index)
 
             ranked = sorted(optional_items, key=_score)
         else:
             ranked = optional_items
 
-        for idx, _d, rule_len in ranked:
-            if rule_len <= remaining_budget:
-                selected_indices.add(idx)
-                remaining_budget -= rule_len
+        for item in ranked:
+            if item.rule_len <= remaining_budget:
+                selected_indices.add(item.index)
+                remaining_budget -= item.rule_len
 
-    return [d for idx, d in indexed if idx in selected_indices]
+    return [raw_directive for idx, raw_directive in enumerate(directives) if idx in selected_indices]
 
 
-def _extract_directive_rules(directives: list[dict[str, Any]]) -> list[str]:
+def _extract_directive_rules(directives: Sequence[DirectiveEntry | Mapping[str, Any]]) -> list[str]:
     """Extract directive rules as a list of strings."""
-    rules = []
-    for directive in directives:
-        rule = _directive_rule_text(directive)
+    rules: list[str] = []
+    for raw_directive in directives:
+        rule = _directive_rule_text(DirectiveEntry.from_raw(raw_directive))
         if rule:
             rules.append(rule)
     return rules
 
 
 def build_directives_section(
-    directives: list[dict[str, Any]],
+    directives: Sequence[DirectiveEntry | Mapping[str, Any]],
     *,
     max_chars: int | None = None,
     query: str | None = None,
@@ -186,7 +230,8 @@ def build_directives_section(
     if not directives:
         return ""
 
-    selected = select_directives(directives, max_chars=max_chars, query=query)
+    entries = [DirectiveEntry.from_raw(d) for d in directives]
+    selected = select_directives(entries, max_chars=max_chars, query=query)
     rules = _extract_directive_rules(selected)
     if not rules:
         return ""
@@ -212,7 +257,7 @@ def build_directives_section(
 
 
 def build_directives_reminder(
-    directives: list[dict[str, Any]],
+    directives: Sequence[DirectiveEntry | Mapping[str, Any]],
     *,
     max_chars: int | None = None,
     query: str | None = None,
@@ -229,7 +274,8 @@ def build_directives_reminder(
     if not directives:
         return ""
 
-    selected = select_directives(directives, max_chars=max_chars, query=query)
+    entries = [DirectiveEntry.from_raw(d) for d in directives]
+    selected = select_directives(entries, max_chars=max_chars, query=query)
     rules = _extract_directive_rules(selected)
     if not rules:
         return ""

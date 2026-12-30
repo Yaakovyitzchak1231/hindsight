@@ -228,3 +228,109 @@ async def test_reflect_with_directives_answers_normally():
     assert "SKU-42" in result.text
     done_tool = next(t for t in provider.seen_tools if t["function"]["name"] == "done")
     assert "directive_compliance" in done_tool["function"]["parameters"]["required"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_compliance",
+    [None, "", "   ", "N/A (abstained)"],
+)
+async def test_abstain_answered_reply_without_directive_compliance_is_rejected_and_reasked(bad_compliance):
+    """With abstain=True and bank directives, a non-empty answer with missing/empty/sentinel
+    directive_compliance must be rejected by _closing_done_usable and re-asked in _finish."""
+    from hindsight_api.engine.reflect.agent import _closing_done_usable, _missing_done_answer
+
+    bad_args: dict = {"answer": "Invoice SKU-42 is billed monthly.", "answer_found": True, "observation_ids": []}
+    if bad_compliance is not None:
+        bad_args["directive_compliance"] = bad_compliance
+    bad_reply = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="d1", name="done", arguments=bad_args)],
+        finish_reason="tool_calls",
+    )
+    good_reply = LLMToolCallResult(
+        tool_calls=[
+            LLMToolCall(
+                id="d2",
+                name="done",
+                arguments={
+                    "answer": "Invoice SKU-42 is billed monthly.",
+                    "answer_found": True,
+                    "directive_compliance": "Directive 1: no PII. Directive 2: clear. Directive 3: includes SKU.",
+                    "observation_ids": [],
+                },
+            )
+        ],
+        finish_reason="tool_calls",
+    )
+
+    assert _closing_done_usable(bad_reply, False, abstain=True, require_directive_compliance=True) is False
+    missing_msg = _missing_done_answer(
+        bad_reply.tool_calls[0], "tool_calls", False, abstain=True, require_directive_compliance=True
+    )
+    assert missing_msg is not None and "directive_compliance" in missing_msg
+    assert _closing_done_usable(good_reply, False, abstain=True, require_directive_compliance=True) is True
+
+    class _ReaskProvider:
+        def __init__(self):
+            self._replies = [
+                LLMToolCallResult(
+                    tool_calls=[LLMToolCall(id="s1", name="search_observations", arguments={"query": "q"})],
+                    finish_reason="tool_calls",
+                ),
+                LLMToolCallResult(
+                    tool_calls=[LLMToolCall(id="r1", name="answer_ready", arguments={"answer_found": True})],
+                    finish_reason="tool_calls",
+                ),
+                bad_reply,
+                good_reply,
+            ]
+            self.calls = 0
+
+        async def call_with_tools(self, **_):
+            reply = self._replies[min(self.calls, len(self._replies) - 1)]
+            self.calls += 1
+            return reply
+
+        async def call(self, *, messages, **_):
+            return LLMCallResult(content=messages[-1]["content"], usage=TokenUsage(input_tokens=1, output_tokens=1))
+
+    provider = _ReaskProvider()
+    result = await run_reflect_agent(
+        llm_config=provider,
+        bank_id="b",
+        query="What is the billing SKU?",
+        bank_profile={"name": "T", "mission": ""},
+        directives=SAMPLE_DIRECTIVES,
+        search_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        read_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        search_observations_fn=AsyncMock(return_value={"observations": [{"id": "o1", "text": "SKU-42 monthly"}]}),
+        recall_fn=AsyncMock(return_value={"memories": []}),
+        expand_fn=AsyncMock(return_value={"memories": []}),
+        has_mental_models=False,
+        include_observations=True,
+        include_recall=False,
+        budget="low",
+        max_iterations=3,
+        abstain=True,
+    )
+
+    assert result.abstained is False
+    assert "SKU-42" in result.text
+    # search_observations + answer_ready + bad done + re-asked good done = 4 calls
+    assert provider.calls == 4
+
+
+def test_select_directives_accepts_typed_directive_entry_models():
+    """DirectiveEntry typed models work end-to-end with select_directives and prompt builders."""
+    from hindsight_api.engine.reflect.prompts import DirectiveEntry
+
+    entries = [DirectiveEntry.from_raw(d) for d in SAMPLE_DIRECTIVES]
+    selected = select_directives(
+        entries,
+        max_chars=210,
+        query="invoice SKU billing cycle",
+    )
+    assert [e.name for e in selected] == ["Safety Policy", "Billing Terminology"]
+    section = build_directives_section(entries)
+    assert "1. **Safety Policy**:" in section
+    assert "Directives 1-3" in build_directives_reminder(entries)
