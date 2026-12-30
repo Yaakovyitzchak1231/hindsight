@@ -8,6 +8,8 @@ Pure function — no DB, no LLM.
 
 from types import SimpleNamespace
 
+import pytest
+
 from hindsight_api.engine.memory_engine import _resolve_reranker_max_candidates
 from hindsight_api.engine.response_models import Budget
 
@@ -47,7 +49,7 @@ def test_none_budget_uses_mid_level():
     assert _resolve_reranker_max_candidates(cfg, None) == 200
 
 
-def test_default_config_caps_low_budget_at_100_and_keeps_mid_high_at_300(monkeypatch):
+def test_default_config_caps_low_budget_at_100_and_keeps_mid_high_at_300(monkeypatch: pytest.MonkeyPatch) -> None:
     """DEFAULT_RERANKER_MAX_CANDIDATES_LOW defaults to 100 while MID/HIGH stay at 300."""
     from hindsight_api.config import (
         DEFAULT_RERANKER_MAX_CANDIDATES,
@@ -77,7 +79,7 @@ def test_default_config_caps_low_budget_at_100_and_keeps_mid_high_at_300(monkeyp
     assert _resolve_reranker_max_candidates(cfg, None) == 300
 
 
-def test_env_override_for_reranker_max_candidates_low(monkeypatch):
+def test_env_override_for_reranker_max_candidates_low(monkeypatch: pytest.MonkeyPatch) -> None:
     """Setting HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW overrides the 100 default, and 0 reverts to flat 300."""
     from hindsight_api.config import (
         ENV_RERANKER_MAX_CANDIDATES,

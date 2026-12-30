@@ -760,8 +760,9 @@ ENV_RERANKER_LITELLM_TIMEOUT = "HINDSIGHT_API_RERANKER_LITELLM_TIMEOUT"
 ENV_RERANKER_LITELLM_SDK_TIMEOUT = "HINDSIGHT_API_RERANKER_LITELLM_SDK_TIMEOUT"
 ENV_RERANKER_GOOGLE_TIMEOUT = "HINDSIGHT_API_RERANKER_GOOGLE_TIMEOUT"
 ENV_RERANKER_MAX_CANDIDATES = "HINDSIGHT_API_RERANKER_MAX_CANDIDATES"
-# Per-budget override of the reranker candidate cap. 0 (default) = unset → fall back to
-# ENV_RERANKER_MAX_CANDIDATES, so the mapping is fully backwards-compatible until set.
+# Per-budget override of the reranker candidate cap. LOW defaults to 100 so lightweight
+# recalls cap cross-encoder scoring; MID and HIGH default to 0 (unset → fall back to
+# ENV_RERANKER_MAX_CANDIDATES). Set LOW=0 explicitly to opt out to the flat cap.
 ENV_RERANKER_MAX_CANDIDATES_LOW = "HINDSIGHT_API_RERANKER_MAX_CANDIDATES_LOW"
 ENV_RERANKER_MAX_CANDIDATES_MID = "HINDSIGHT_API_RERANKER_MAX_CANDIDATES_MID"
 ENV_RERANKER_MAX_CANDIDATES_HIGH = "HINDSIGHT_API_RERANKER_MAX_CANDIDATES_HIGH"
@@ -1601,7 +1602,7 @@ DEFAULT_RERANKER_GOOGLE_TIMEOUT = 60.0
 DEFAULT_RERANKER_MAX_CANDIDATES = 300
 # Per-budget reranker candidate caps. 0 = unset → falls back to DEFAULT_RERANKER_MAX_CANDIDATES.
 # LOW defaults to 100 so lightweight/proactive recalls cap cross-encoder scoring at 100 candidates
-# while MID and HIGH stay at 300 unless overridden via env.
+# while MID and HIGH stay at 300 unless overridden via env. Set LOW=0 explicitly to opt out to 300.
 DEFAULT_RERANKER_MAX_CANDIDATES_LOW = 100
 DEFAULT_RERANKER_MAX_CANDIDATES_MID = 0
 DEFAULT_RERANKER_MAX_CANDIDATES_HIGH = 0

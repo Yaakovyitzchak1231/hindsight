@@ -2035,6 +2035,21 @@ from .db_utils import acquire_with_retry, escape_like, retry_with_backoff, use_o
 from .storage import bank_storage_prefix
 
 
+def _prepare_recall_query(query: str, *, bank_id: str) -> str:
+    """Sanitize and bound a recall query to ``recall_max_query_tokens``.
+
+    Shared between ``recall_async`` and ``reflect_async``'s recall tool callbacks so
+    precomputed shared embeddings always match the exact text ``recall_async`` uses
+    for text/BM25 search and never bypass ``recall_max_query_tokens`` for embedding cost.
+    """
+    sanitized = sanitize_text(query) or ""
+    return _truncate_query_to_token_limit(
+        sanitized,
+        get_config().recall_max_query_tokens,
+        log_prefix=f"[RECALL {bank_id[:8]}] ",
+    )
+
+
 def _truncate_query_to_token_limit(query: str, max_query_tokens: int, log_prefix: str = "") -> str:
     """Bound a recall query to ``max_query_tokens`` tokens (``0`` disables the cap).
 
@@ -10262,26 +10277,18 @@ class MemoryEngine(MemoryEngineInterface):
         # inside _search_with_retries.
         request_context.raise_if_cancelled()
 
-        # Sanitize the query at ingress: a client may serialize a half-emoji as a
-        # lone UTF-16 surrogate, which crashes downstream logging, the embedder, and
-        # the cross-encoder tokenizer with an HTTP 500 (see issue #1875). Cleaning it
-        # here protects every sink that the query flows into.
-        query = sanitize_text(query) or ""
-
-        # Bound the query length at the engine ingress, for every caller (REST,
-        # consolidation, reflect tools, MCP tools, context extension). Consolidation
-        # recalls with the *whole fact text* as the query, so a degenerate extraction
-        # (58k words, 4 distinct) became a 54k-term OR tsquery whose evaluation blew
-        # Postgres' stack depth (SQLSTATE 54001) and wedged the bank's consolidation for
-        # a week (issue #3134). The REST handler used to reject an over-cap query with
-        # HTTP 400 instead (PR #298); that was dropped because clients cut queries by
-        # characters, and code packs enough tokens per character that a 2000-character
-        # prompt from the coding-agents plugin failed recall outright.
-        query = _truncate_query_to_token_limit(
-            query,
-            get_config().recall_max_query_tokens,
-            log_prefix=f"[RECALL {bank_id[:8]}] ",
-        )
+        # Sanitize and bound the query length at the engine ingress, for every caller (REST,
+        # consolidation, reflect tools, MCP tools, context extension). Sanitization strips
+        # lone UTF-16 surrogates that crash downstream logging, the embedder, and the
+        # cross-encoder tokenizer (issue #1875). Consolidation recalls with the *whole fact
+        # text* as the query, so a degenerate extraction (58k words, 4 distinct) became a
+        # 54k-term OR tsquery whose evaluation blew Postgres' stack depth (SQLSTATE 54001)
+        # and wedged the bank's consolidation for a week (issue #3134). The REST handler
+        # used to reject an over-cap query with HTTP 400 instead (PR #298); that was dropped
+        # because clients cut queries by characters, and code packs enough tokens per
+        # character that a 2000-character prompt from the coding-agents plugin failed recall
+        # outright.
+        query = _prepare_recall_query(query, bank_id=bank_id)
 
         # Default to all fact types if not specified
         if fact_type is None:
@@ -17725,11 +17732,12 @@ class MemoryEngine(MemoryEngineInterface):
         )
 
         async def search_observations_fn(q: str, max_tokens: int) -> dict[str, Any]:
-            query_embedding = await _get_query_embedding(q)
+            prepared_q = _prepare_recall_query(q, bank_id=bank_id)
+            query_embedding = await _get_query_embedding(prepared_q)
             return await tool_search_observations(
                 self,
                 bank_id,
-                q,
+                prepared_q,
                 request_context,
                 max_tokens=max_tokens,
                 tags=tags,
@@ -17754,11 +17762,12 @@ class MemoryEngine(MemoryEngineInterface):
         # here as defaults instead is what made #4239 invisible -- they read as live
         # while `_execute_tool` passed positionally past them.
         async def recall_fn(q: str, max_tokens: int, max_chunk_tokens: int) -> dict[str, Any]:
-            query_embedding = await _get_query_embedding(q)
+            prepared_q = _prepare_recall_query(q, bank_id=bank_id)
+            query_embedding = await _get_query_embedding(prepared_q)
             return await tool_recall(
                 self,
                 bank_id,
-                q,
+                prepared_q,
                 request_context,
                 max_tokens=max_tokens,
                 tags=tags,
