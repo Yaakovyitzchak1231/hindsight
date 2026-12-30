@@ -326,6 +326,40 @@ def test_full_chunk_is_shown_after_truncated_copy_but_not_vice_versa():
     assert later_trunc["already_shown"] == {"chunks": ["c1"]}
 
 
+def test_longer_truncated_chunk_is_shown_while_equal_or_shorter_prefix_is_suppressed():
+    presenter = ToolResultPresenter()
+    first = presenter.present({"chunks": {"bank_doc_0": {"chunk_text": "alpha beta", "truncated": True}}})
+    assert first["chunks"] == {"c1": {"chunk_text": "alpha beta", "truncated": True}}
+    assert "already_shown" not in first
+
+    # Increasing max_chunk_tokens returns a longer truncated prefix with new text: must be shown.
+    longer = presenter.present({"chunks": {"bank_doc_0": {"chunk_text": "alpha beta gamma delta", "truncated": True}}})
+    assert longer["chunks"] == {"c1": {"chunk_text": "alpha beta gamma delta", "truncated": True}}
+    assert "already_shown" not in longer
+
+    # Repeating the same or a shorter truncated prefix is suppressed.
+    same = presenter.present({"chunks": {"bank_doc_0": {"chunk_text": "alpha beta gamma delta", "truncated": True}}})
+    assert "chunks" not in same
+    assert same["already_shown"] == {"chunks": ["c1"]}
+
+    shorter = presenter.present({"chunks": {"bank_doc_0": {"chunk_text": "alpha beta", "truncated": True}}})
+    assert "chunks" not in shorter
+    assert shorter["already_shown"] == {"chunks": ["c1"]}
+
+    # Once the full chunk arrives, it is still shown and suppresses all later truncated copies.
+    full = presenter.present(
+        {"chunks": {"bank_doc_0": {"chunk_text": "alpha beta gamma delta epsilon", "truncated": False}}}
+    )
+    assert full["chunks"] == {"c1": {"chunk_text": "alpha beta gamma delta epsilon"}}
+    assert "already_shown" not in full
+
+    after_full = presenter.present(
+        {"chunks": {"bank_doc_0": {"chunk_text": "alpha beta gamma delta eps", "truncated": True}}}
+    )
+    assert "chunks" not in after_full
+    assert after_full["already_shown"] == {"chunks": ["c1"]}
+
+
 def test_source_facts_are_deduplicated_and_empty_map_is_preserved():
     presenter = ToolResultPresenter()
     assert presenter.present({"source_facts": {}}) == {"source_facts": {}}

@@ -94,6 +94,7 @@ class ToolResultPresenter:
         self._id_by_alias: dict[str, str] = {}
         self._counters: dict[str, int] = {}
         self._shown: set[tuple[str, str, bool]] = set()
+        self._shown_chunk_texts: dict[str, str] = {}
         self._seen_uuids: set[str] = set()
 
     def see(self, text: str) -> None:
@@ -198,12 +199,20 @@ class ToolResultPresenter:
                 for cid, chunk in value.items():
                     cid_str = str(cid)
                     alias = self.alias(cid_str, "c")
-                    is_full = not bool(chunk.get("truncated")) if isinstance(chunk, dict) else True
-                    seen_key = ("chunks", cid_str, is_full)
-                    if ("chunks", cid_str, True) in self._shown or seen_key in self._shown:
+                    if ("chunks", cid_str, True) in self._shown:
                         shown.setdefault(key, []).append(alias)
                         continue
-                    self._shown.add(seen_key)
+                    if isinstance(chunk, dict) and chunk.get("truncated"):
+                        raw_text = self._chunk_text(chunk)
+                        prev_text = self._shown_chunk_texts.get(cid_str)
+                        if prev_text is not None and prev_text.startswith(raw_text):
+                            shown.setdefault(key, []).append(alias)
+                            continue
+                        if prev_text is None or len(raw_text) >= len(prev_text):
+                            self._shown_chunk_texts[cid_str] = raw_text
+                    else:
+                        self._shown.add(("chunks", cid_str, True))
+                        self._shown_chunk_texts.pop(cid_str, None)
                     chunks[alias] = self._present_chunk(chunk)
                 if chunks or key not in shown:
                     out[key] = chunks
@@ -271,6 +280,14 @@ class ToolResultPresenter:
             if "id" in chunk:
                 out["chunk"]["id"] = self.alias(str(chunk["id"]), "c")
         return out
+
+    @staticmethod
+    def _chunk_text(chunk: dict[str, Any]) -> str:
+        text = chunk.get("chunk_text")
+        if isinstance(text, str):
+            return text
+        text = chunk.get("text")
+        return text if isinstance(text, str) else ""
 
     def _present_chunk(self, chunk: Any) -> Any:
         if not isinstance(chunk, dict):
