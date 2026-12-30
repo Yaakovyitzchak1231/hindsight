@@ -31,6 +31,72 @@ _FINAL_PROMPT_CONTEXT_FRACTION = 0.8
 _DEFAULT_ROLE = "You are a reflection agent that answers questions by reasoning over retrieved memories."
 _DEFAULT_FINAL_ROLE = "You are a thoughtful assistant that synthesizes answers from retrieved memories."
 
+#: Deterministic character cap for the ``ALREADY TOLD ME`` prior-thought section in
+#: caller-supplied reflect ``context`` (``round_query``, ``build_system_prompt_for_tools``,
+#: and ``_bank_identity_section``). Bounding only the prior-thought section keeps named
+#: request files (up to ``watch.REQUEST_FILES_CAP`` = 24,000 chars) and current work
+#: (``WHAT I DID SINCE THE LAST CHECK``) intact instead of slicing the assembled context
+#: at a fixed offset.
+ALREADY_TOLD_CONTEXT_MAX_CHARS = 3_000
+_ALREADY_TOLD_HEADER = "ALREADY TOLD ME:\n"
+_ALREADY_TOLD_SECTION_MARKER = "\n\nALREADY TOLD ME:\n"
+_SET_ASIDE_SECTION_MARKER = "\n\nI SET THESE ASIDE"
+
+
+def cap_reflect_context(context: str, max_already_told_chars: int = ALREADY_TOLD_CONTEXT_MAX_CHARS) -> str:
+    """Bound the ``ALREADY TOLD ME`` section in caller-supplied reflect ``context``.
+
+    Only the ``ALREADY TOLD ME`` prior-thought body is trimmed (keeping the newest lines
+    that fit within ``max_already_told_chars``) so sections such as ``MY LATEST STEP``,
+    ``MY REQUEST``, ``THE FILE MY REQUEST POINTS TO`` (up to 24,000 chars of named files),
+    ``WHAT I DID SINCE THE LAST CHECK``, and ``I SET THESE ASIDE`` are never truncated.
+    """
+    start = -1
+    header = ""
+    if context.startswith(_ALREADY_TOLD_HEADER):
+        start = 0
+        header = _ALREADY_TOLD_HEADER
+    else:
+        idx = context.find(_ALREADY_TOLD_SECTION_MARKER)
+        if idx != -1:
+            start = idx
+            header = _ALREADY_TOLD_SECTION_MARKER
+
+    if start == -1:
+        return context
+
+    body_start = start + len(header)
+    end = context.find(_SET_ASIDE_SECTION_MARKER, body_start)
+    if end == -1:
+        end = len(context)
+
+    body = context[body_start:end]
+    if len(body) <= max_already_told_chars:
+        return context
+
+    before = context[:start]
+    after = context[end:]
+    if max_already_told_chars <= 0:
+        return before + (after.lstrip("\n") if not before else after)
+
+    lines = body.splitlines()
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        sep = 1 if kept else 0
+        if used + sep + len(line) > max_already_told_chars:
+            if not kept:
+                kept.append(line[:max_already_told_chars])
+            break
+        kept.append(line)
+        used += sep + len(line)
+
+    if not kept:
+        return before + (after.lstrip("\n") if not before else after)
+
+    kept.reverse()
+    return before + header + "\n".join(kept) + after
+
 
 def _current_datetime(tz: tzinfo = timezone.utc) -> str:
     """Return the current date and time in the bank's zone, named, for time-relative reasoning.
@@ -675,7 +741,7 @@ def build_system_prompt_for_tools(
         parts.append(disposition_line)
 
     if context:
-        parts.append(f"\n## Additional Context\n{context}")
+        parts.append(f"\n## Additional Context\n{cap_reflect_context(context)}")
 
     # Add directive reminder at the END for recency effect
     if directives:
@@ -935,7 +1001,7 @@ def _bank_identity_section(bank_profile: dict, additional_context: str | None) -
             parts.append(f"Disposition: {', '.join(traits)}")
 
     if additional_context:
-        parts.append(f"\n## Additional Context\n{additional_context}")
+        parts.append(f"\n## Additional Context\n{cap_reflect_context(additional_context)}")
     return parts
 
 

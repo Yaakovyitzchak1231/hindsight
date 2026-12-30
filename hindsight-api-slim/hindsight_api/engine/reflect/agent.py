@@ -13,7 +13,7 @@ import copy
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import timezone, tzinfo
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol, cast
@@ -49,6 +49,7 @@ from .prompts import (
     build_final_system_prompt,
     build_reduce_prompt,
     build_system_prompt_for_tools,
+    cap_reflect_context,
     fact_dates,
     split_context_history,
 )
@@ -673,6 +674,8 @@ async def _run_reflect_agent_inner(
     tz: tzinfo = timezone.utc,
     on_interrupt: list[Callable[[], None]] | None = None,
     max_llm_calls: int | None = None,
+    prior_memory_ids: Collection[str] | None = None,
+    stuck: bool = False,
 ) -> ReflectAgentResult:
     """
     Execute the reflect agent loop.
@@ -730,6 +733,9 @@ async def _run_reflect_agent_inner(
         ReflectAgentResult with final answer and metadata
     """
     start_time = time.perf_counter()
+    prior_memory_ids_set: frozenset[str] = (
+        frozenset(str(i) for i in prior_memory_ids) if prior_memory_ids else frozenset()
+    )
     decision_orchestrated = evidence_is_sufficient_fn is not None
     call_cap: _LLMCallCap | None = None
     if max_llm_calls is not None:
@@ -1108,12 +1114,16 @@ async def _run_reflect_agent_inner(
         )
         return result
 
-    def _abstained(iterations_completed: int) -> ReflectAgentResult:
+    def _abstained(iterations_completed: int, *, reason: str | None = None) -> ReflectAgentResult:
         """The empty answer an ``abstain`` caller asked for, in place of searching on or failing."""
-        logger.info(f"[REFLECT {reflect_id}] Abstained: what was retrieved does not answer the request.")
+        if reason:
+            logger.info(f"[REFLECT {reflect_id}] Abstained early ({reason}).")
+        else:
+            logger.info(f"[REFLECT {reflect_id}] Abstained: what was retrieved does not answer the request.")
         return ReflectAgentResult(
             text="",
             abstained=True,
+            abstain_reason=reason,
             iterations=iterations_completed,
             tools_called=total_tools_called,
             tool_trace=tool_trace,
@@ -1601,7 +1611,8 @@ async def _run_reflect_agent_inner(
             # the plan it came with. The temperature is the mechanical passes' one, which stays
             # unset for reasoning models that refuse any. If the call fails, the request is searched
             # as written: losing the rewrite costs recall quality, failing would cost the answer.
-            request = f"{query}\n\n## Context\n{context}" if context and context.strip() else query
+            capped_context = cap_reflect_context(context) if context and context.strip() else ""
+            request = f"{query}\n\n## Context\n{capped_context}" if capped_context else query
             try:
                 distilled = (
                     (
@@ -1995,6 +2006,38 @@ async def _run_reflect_agent_inner(
                 tool_results = _drop_shown_evidence(other_tools, tool_results, shown_evidence)
                 round_found_nothing_new = iteration > 0 and len(shown_evidence) == already_shown
 
+                # Gate already-sent memories before pruning, sufficiency checks, follow-up turns,
+                # or synthesis: for a non-stuck abstaining caller (e.g. a live session work check),
+                # if every retrieved memory and observation ID is already in prior_memory_ids,
+                # any note synthesized from them would be discarded post-hoc as same_memories.
+                if (
+                    abstain
+                    and not stuck
+                    and prior_memory_ids_set
+                    and _retrieved_ids_all_prior(
+                        other_tools,
+                        tool_results,
+                        prior_memory_ids_set,
+                        existing_ids=available_memory_ids | available_observation_ids,
+                    )
+                ):
+                    for tc, result_data in zip(other_tools, tool_results):
+                        if isinstance(result_data, tuple):
+                            output, duration_ms = result_data
+                            input_dict = {"tool": tc.name, **tc.arguments}
+                            tool_trace.append(
+                                ToolCall(
+                                    tool=tc.name,
+                                    reason=tc.arguments.get("reason"),
+                                    input=input_dict,
+                                    output=output,
+                                    duration_ms=duration_ms,
+                                    started_at_ms=tools_started_at_ms,
+                                    iteration=iteration + 1,
+                                )
+                            )
+                    return _abstained(iteration + 1, reason="same_memories")
+
             if (
                 decision_orchestrated
                 and iteration == 0
@@ -2236,6 +2279,46 @@ def _fresh_usable_pages(tool_calls: list["LLMToolCall"], tool_results: list[Any]
 
 _EVIDENCE_LISTS = ("mental_models", "observations", "memories")
 _ROUND_TOOLS = ("search_mental_models", "search_observations", "recall")
+
+
+def _retrieved_ids_all_prior(
+    tool_calls: list["LLMToolCall"],
+    tool_results: list[Any],
+    prior_ids: frozenset[str],
+    *,
+    existing_ids: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """Return True when a parallel round retrieved at least one observation/memory ID and
+    every retrieved ID (plus any already-available IDs from earlier iterations) is in ``prior_ids``.
+
+    Returns False on tool exceptions, error payloads, non-empty mental-model hits, or empty
+    retrieval so those paths continue through the normal reflect loop.
+    """
+    if not prior_ids:
+        return False
+    retrieved_ids: set[str] = set()
+    for tc, result_data in zip(tool_calls, tool_results):
+        if isinstance(result_data, Exception) or not isinstance(result_data, tuple):
+            return False
+        output = result_data[0]
+        if not isinstance(output, dict) or "error" in output:
+            return False
+        normalized = _normalize_tool_name(tc.name)
+        if normalized in ("search_mental_models", "read_mental_models") and output.get("mental_models"):
+            return False
+        if normalized == "search_observations" and isinstance(output.get("observations"), list):
+            for obs in output["observations"]:
+                if isinstance(obs, dict) and obs.get("id") is not None:
+                    retrieved_ids.add(str(obs["id"]))
+        if isinstance(output.get("memories"), list):
+            for mem in output["memories"]:
+                if isinstance(mem, dict) and mem.get("id") is not None:
+                    retrieved_ids.add(str(mem["id"]))
+        for mem_fact in returned_memories(normalized, output):
+            if mem_fact.id:
+                retrieved_ids.add(str(mem_fact.id))
+    all_ids = retrieved_ids | set(existing_ids)
+    return bool(all_ids) and all_ids <= prior_ids
 
 
 def _drop_shown_evidence(

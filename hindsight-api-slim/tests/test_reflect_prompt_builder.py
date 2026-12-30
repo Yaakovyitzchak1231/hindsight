@@ -781,3 +781,104 @@ def test_a_bank_without_directives_is_never_told_to_defer_to_them():
     directives = [{"name": "Lang", "content": "Always respond in French."}]
     assert "HIGHER PRIORITY" in build_system_prompt_for_tools(BANK, directives=directives)
     assert "follow the directive" in build_final_system_prompt(None, directives=directives)
+
+
+def test_reflect_prompts_cap_already_told_me_preserving_other_sections() -> None:
+    """Tool-call and closing synthesis prompts bound ALREADY TOLD ME to
+    ALREADY_TOLD_CONTEXT_MAX_CHARS while keeping MY LATEST STEP, MY REQUEST,
+    THE FILE MY REQUEST POINTS TO, and I SET THESE ASIDE intact."""
+    from hindsight_api.engine.reflect.prompts import (
+        ALREADY_TOLD_CONTEXT_MAX_CHARS,
+        build_final_prompt,
+        build_reduce_prompt,
+        cap_reflect_context,
+    )
+
+    latest_step = 'MY LATEST STEP:\nagent called Edit: {"file_path": "pay/rounding.py"}'
+    my_request = "MY REQUEST:\nFix half-cent rounding in pay/rounding.py."
+    request_file = (
+        "THE FILE MY REQUEST POINTS TO (its rules are part of my request and are current: where memory "
+        "says otherwise, the file wins and memory is out of date):\n/jobs/JOB.md:\n" + ("Keep rule X. " * 200)
+    )
+    already_told = "ALREADY TOLD ME:\n" + "\n".join(
+        f"Old thought #{i:03d}: " + ("verbose prior note " * 15) for i in range(80)
+    )
+    set_aside = "I SET THESE ASIDE OR ALREADY DID THEM (never raise them again):\nDo not repeat rule Z."
+    huge_context = "\n\n".join([latest_step, my_request, request_file, already_told, set_aside])
+
+    capped = cap_reflect_context(huge_context)
+    already_told_body = capped.split("\n\nALREADY TOLD ME:\n", 1)[1].split("\n\nI SET THESE ASIDE", 1)[0]
+    assert len(already_told_body) <= ALREADY_TOLD_CONTEXT_MAX_CHARS
+    assert latest_step in capped
+    assert my_request in capped
+    assert request_file in capped
+    assert set_aside in capped
+    assert "Old thought #000:" not in capped
+    assert "Old thought #079:" in capped
+
+    tools_prompt = build_system_prompt_for_tools(BANK, context=huge_context)
+    assert "## Additional Context\n" + capped in tools_prompt
+    assert "Old thought #000:" not in tools_prompt
+
+    final_prompt = build_final_prompt("q", [], BANK, additional_context=huge_context)
+    assert "## Additional Context\n" + capped in final_prompt
+    assert "Old thought #000:" not in final_prompt
+
+    reduce_prompt = build_reduce_prompt("q", ["claim 1"], BANK, additional_context=huge_context)
+    assert "## Additional Context\n" + capped in reduce_prompt
+    assert "Old thought #000:" not in reduce_prompt
+
+
+def test_reflect_prompts_preserve_large_named_files_and_current_work() -> None:
+    """Two 8,000-char named files plus WHAT I DID SINCE THE LAST CHECK must stay intact in
+    search, tool-call, and closing prompts whether or not ALREADY TOLD ME is present."""
+    from hindsight_api.engine.reflect.prompts import (
+        ALREADY_TOLD_CONTEXT_MAX_CHARS,
+        build_final_prompt,
+        cap_reflect_context,
+    )
+    from hindsight_api.engine.sessions import watch as W
+
+    file_one = "/jobs/JOB.md:\n" + ("A" * 7_950) + "\nEND_FILE_ONE"
+    file_two = "/jobs/RUNBOOK.md:\n" + ("B" * 7_950) + "\nEND_FILE_TWO"
+    request_files = (
+        "THE FILE MY REQUEST POINTS TO (its rules are part of my request and are current: where memory "
+        f"says otherwise, the file wins and memory is out of date):\n{file_one}{W.REQUEST_FILE_SEP}{file_two}"
+    )
+    latest_step = 'MY LATEST STEP:\nagent called Edit: {"file_path": "pay/rounding.py"}'
+    my_request = "MY REQUEST:\nRead /jobs/JOB.md and /jobs/RUNBOOK.md and apply the migration."
+    work_section = (
+        "WHAT I DID SINCE THE LAST CHECK:\n"
+        'agent called Read: {"file_path": "/jobs/RUNBOOK.md"}\n'
+        'agent called Edit: {"file_path": "pay/rounding.py", "new_string": "ROUND_HALF_DOWN"}\n'
+        "agent said: Updated rounding mode per RUNBOOK.md."
+    )
+
+    # Without ALREADY TOLD ME: >16,000 chars of named files + current work stay untouched.
+    context_without_prior = "\n\n".join([latest_step, my_request, request_files, work_section])
+    assert len(context_without_prior) > 16_000
+    assert cap_reflect_context(context_without_prior) == context_without_prior
+
+    tools_prompt = build_system_prompt_for_tools(BANK, context=context_without_prior)
+    assert "END_FILE_ONE" in tools_prompt
+    assert "END_FILE_TWO" in tools_prompt
+    assert work_section in tools_prompt
+
+    final_prompt = build_final_prompt("q", [], BANK, additional_context=context_without_prior)
+    assert "END_FILE_ONE" in final_prompt
+    assert "END_FILE_TWO" in final_prompt
+    assert work_section in final_prompt
+
+    # With a large ALREADY TOLD ME: only ALREADY TOLD ME is trimmed; files and work stay intact.
+    already_told = "ALREADY TOLD ME:\n" + "\n".join(
+        f"Prior #{i:03d}: " + ("verbose prior note " * 15) for i in range(60)
+    )
+    context_with_prior = "\n\n".join([latest_step, my_request, request_files, work_section, already_told])
+    capped_with_prior = cap_reflect_context(context_with_prior)
+    assert "END_FILE_ONE" in capped_with_prior
+    assert "END_FILE_TWO" in capped_with_prior
+    assert work_section in capped_with_prior
+    assert "Prior #000:" not in capped_with_prior
+    assert "Prior #059:" in capped_with_prior
+    trimmed_body = capped_with_prior.split("\n\nALREADY TOLD ME:\n", 1)[1]
+    assert len(trimmed_body) <= ALREADY_TOLD_CONTEXT_MAX_CHARS

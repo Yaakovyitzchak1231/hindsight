@@ -1141,8 +1141,10 @@ class SessionService:
         aside = [n.text for n in aside_notes]
         context = W.situation(goal, m, list(state.sent), aside, state.request_file, list(state.earlier_goals))
         asked = W.question(state)
+        stuck = m.trigger == "request" or " failed: " in m.text
         text, error = "", None
         refused: str | None = None
+        abstain_reason: str | None = None
         memories: list[TraceMemory] = []
         steps: list[TraceStep] = []
         # The check's own trace, bound around reflect: reflect joins a bound run of its own operation
@@ -1173,6 +1175,8 @@ class SessionService:
                     # Its own operation to the validator: a deployment can gate or meter checks apart
                     # from the reflects callers ask for, though the check runs with an internal context.
                     _validator_operation=SESSION_CHECK_OPERATION,
+                    _prior_memory_ids=state.sent_memories,
+                    _stuck=stuck,
                     # Reflect's own bar for every check: a stricter one for requests (0.5, from beta's
                     # rule-only heads-ups) was dropped with the open question, which should lean to speaking.
                     request_context=rc,
@@ -1180,13 +1184,27 @@ class SessionService:
                 timeout=CHECK_TIMEOUT_S,
             )
             text = W.strip_refs(result.text or "")
+            abstain_reason = getattr(result, "abstain_reason", None)
             memories = [
                 TraceMemory(id=str(f.id), text=str(getattr(f, "text", "") or "")[:500])
                 for kind, facts in result.based_on.items()
                 if kind not in ("directives", "mental-models")
                 for f in facts
             ]
+            if abstain_reason == "same_memories" and not memories:
+                seen_ids: set[str] = set()
+                for t in result.tool_trace:
+                    out = t.output if isinstance(t.output, dict) else {}
+                    for key in ("observations", "memories"):
+                        for item in out.get(key) or ():
+                            if isinstance(item, dict) and item.get("id"):
+                                item_id = str(item["id"])
+                                if item_id not in seen_ids:
+                                    seen_ids.add(item_id)
+                                    memories.append(TraceMemory(id=item_id, text=str(item.get("text") or "")[:500]))
             steps = _trace_steps(result)
+            if abstain_reason == "same_memories":
+                steps.append(TraceStep(kind="early_abstain", ms=0, detail="same_memories"))
         except TimeoutError:
             logger.warning(f"session check timed out for {bank_id}/{session_id} after {CHECK_TIMEOUT_S}s")
             error = "timeout"
@@ -1219,7 +1237,7 @@ class SessionService:
                     memory_ids,
                     aside,
                     [n.text for n in recent_notes],
-                    stuck=m.trigger == "request" or " failed: " in m.text,
+                    stuck=stuck,
                     spent=[n.text for n in spent_notes if set(n.memory_ids) & set(memory_ids)],
                 )
                 or ("own_session" if await self._from_this_session(bank_id, session_id, memory_ids, rc) else None)
@@ -1228,6 +1246,9 @@ class SessionService:
             else:
                 source = await self._source_of(bank_id, memory_ids, text, rc, seen=context)
                 outcome = "thought"
+        elif not error and not refused and abstain_reason == "same_memories":
+            repeat = "same_memories"
+            outcome = "repeat"
         record = MomentRecord(
             at=_now(),
             seen_at=_seen_at(m),
@@ -1240,7 +1261,7 @@ class SessionService:
             outcome=outcome,
             repeat_reason=repeat,
             # A held-back thought is not in the notes: its words are kept here, so it can be read.
-            thought=text[:1000] if repeat else None,
+            thought=text[:1000] if (repeat and text) else None,
             ms=int((time.monotonic() - t0) * 1000),
             # A check that sent nothing keeps its steps too: a silence that should have spoken (the
             # first check of a request, 2026-12-17) could not be read without them.

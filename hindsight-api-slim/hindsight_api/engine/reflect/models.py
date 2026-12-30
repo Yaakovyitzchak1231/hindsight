@@ -153,6 +153,10 @@ class ReflectAgentResult(BaseModel):
     abstained: bool = Field(
         default=False, description="The caller allowed no answer, and what was retrieved did not answer it"
     )
+    abstain_reason: str | None = Field(
+        default=None,
+        description="Internal reason for an early abstention (e.g. 'same_memories'), or None for ordinary abstention.",
+    )
     document: StructuredDocument | None = Field(
         default=None,
         description=(
