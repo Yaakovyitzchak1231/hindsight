@@ -2917,8 +2917,9 @@ class HindsightMemoryProvider(MemoryProvider):
         # recall_sync stays opt-in because it has no such cap (only Hermes' own, 8s) on every turn.
         if not self._prefetch_queued:
             self.queue_prefetch(query, session_id=session_id)
+        deadline = time.monotonic() + _PREFETCH_JOIN_SECONDS
         # The background worker's result: the previous turn's, or this one's on a first turn.
-        self._join_prefetch(_PREFETCH_JOIN_SECONDS, log=True)
+        self._join_prefetch(max(0.0, deadline - time.monotonic()), log=True)
         with self._prefetch_lock:
             result, count = self._prefetch_result, self._prefetch_count
             cached_sig = self._prefetch_query_signature
@@ -2933,7 +2934,9 @@ class HindsightMemoryProvider(MemoryProvider):
                     self._prefetch_topic_shift_threshold,
                 )
                 self.queue_prefetch(query, session_id=session_id, wait_for_retain=False)
-                self._join_prefetch(_PREFETCH_JOIN_SECONDS, log=True)
+                remaining = deadline - time.monotonic()
+                if remaining > 0.0:
+                    self._join_prefetch(remaining, log=True)
                 with self._prefetch_lock:
                     result, count = self._prefetch_result, self._prefetch_count
                     self._prefetch_result, self._prefetch_count = "", 0
@@ -3099,9 +3102,8 @@ class HindsightMemoryProvider(MemoryProvider):
             text, count = self._do_recall(query)
             with self._prefetch_lock:
                 if generation == self._prefetch_generation:
+                    self._prefetch_result, self._prefetch_count = text, count
                     self._prefetch_query_signature = signature
-                    if text:
-                        self._prefetch_result, self._prefetch_count = text, count
 
         self._prefetch_thread = spawn_context_thread(_run, name="hindsight-prefetch")
         self._prefetch_thread.start()

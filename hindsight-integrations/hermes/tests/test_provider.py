@@ -1750,3 +1750,63 @@ def test_prefetch_topic_shift_threshold_zero_disables_invalidation(provider):
     assert "Postgres connection pool timeout" in block
     assert len(fake.recalls) == 1
     instance.shutdown()
+
+
+def test_empty_second_prefetch_clears_stale_result_and_does_not_mislabel(provider):
+    """If query A leaves a cached result and query B returns nothing, prefetch(B) must not inject A's memories."""
+
+    class EmptyOnSecondTopicClient(FakeClient):
+        async def arecall(self, **kwargs):
+            self.recalls.append(kwargs)
+            if "tokyo" in kwargs["query"].lower():
+                return FakeRecallResponse([])
+            return FakeRecallResponse(["Postgres connection pool timeout is set to 30s"])
+
+    instance, fake = provider({"prefetch_waits_for_retain": False}, client=EmptyOnSecondTopicClient())
+    instance.queue_prefetch("Help me debug the PostgreSQL connection pool timeout in FastAPI")
+    instance._prefetch_thread.join(5)
+    assert len(fake.recalls) == 1
+
+    # Query B runs in the background before prefetch() consumes A, and returns nothing.
+    instance.queue_prefetch("What is my flight itinerary to Tokyo next week?")
+    instance._prefetch_thread.join(5)
+    assert len(fake.recalls) == 2
+
+    block = instance.prefetch("What is my flight itinerary to Tokyo next week?")
+    assert block == ""
+    assert "Postgres connection pool timeout" not in block
+    assert len(fake.recalls) == 2
+    instance.shutdown()
+
+
+def test_topic_shift_shares_single_deadline_with_slow_previous_worker(provider, monkeypatch):
+    """A slow previous worker plus a slow topic-shift fallback share one _PREFETCH_JOIN_SECONDS deadline."""
+    join_budget = 0.25
+    monkeypatch.setattr(plugin, "_PREFETCH_JOIN_SECONDS", join_budget)
+    release_second = threading.Event()
+
+    class SlowBothWorkersClient(FakeClient):
+        async def arecall(self, **kwargs):
+            self.recalls.append(kwargs)
+            if "tokyo" in kwargs["query"].lower():
+                while not release_second.is_set():
+                    await asyncio.sleep(0.01)
+                return FakeRecallResponse(["Flight JL005 to Tokyo"])
+            # Finishes just past half the budget so the first join succeeds and triggers a topic shift.
+            await asyncio.sleep(0.15)
+            return FakeRecallResponse(["Postgres connection pool timeout"])
+
+    instance, fake = provider({"prefetch_waits_for_retain": False}, client=SlowBothWorkersClient())
+    instance.queue_prefetch("Help me debug the PostgreSQL connection pool timeout in FastAPI")
+
+    started = time.monotonic()
+    block = instance.prefetch("What is my flight itinerary to Tokyo next week?")
+    elapsed = time.monotonic() - started
+
+    assert block == ""
+    assert len(fake.recalls) == 2
+    # Without a shared deadline this would wait ~0.15s + 0.25s = ~0.40s.
+    assert elapsed < join_budget + 0.10
+    release_second.set()
+    instance._prefetch_thread.join(5)
+    instance.shutdown()
