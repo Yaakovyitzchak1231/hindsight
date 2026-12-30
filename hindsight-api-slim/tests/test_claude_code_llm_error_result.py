@@ -398,3 +398,206 @@ async def test_call_reports_usage_from_result_message(monkeypatch):
     usage = (await _instantiate_provider().call(messages=[{"role": "user", "content": "hi"}], max_retries=0)).usage
 
     assert (usage.input_tokens, usage.output_tokens, usage.total_tokens, usage.cached_tokens) == (1210, 30, 1240, 1000)
+
+
+@pytest.mark.asyncio
+async def test_call_fails_fast_on_os_e2big_without_retry(monkeypatch):
+    """OS errno.E2BIG must fail on attempt 1 with zero retries and zero backoff sleep."""
+    import asyncio
+    import errno
+
+    import claude_agent_sdk
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleeps.append(delay)
+
+    async def fake_query(prompt, options: _FakeOptions):
+        nonlocal attempts
+        attempts += 1
+        raise OSError(errno.E2BIG, "Argument list too long")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeAgentOptions", _FakeOptions)
+    monkeypatch.setattr(claude_agent_sdk, "AssistantMessage", _FakeAssistantMessage)
+    monkeypatch.setattr(claude_agent_sdk, "TextBlock", _FakeTextBlock)
+    monkeypatch.setattr(claude_agent_sdk, "ResultMessage", _FakeResultMessage)
+    monkeypatch.setattr(claude_agent_sdk, "query", fake_query)
+
+    with pytest.raises(OSError) as excinfo:
+        await _instantiate_provider().call(
+            messages=[{"role": "user", "content": "hi"}],
+            max_retries=5,
+            initial_backoff=1.0,
+            scope="reflect",
+        )
+
+    assert excinfo.value.errno == errno.E2BIG
+    assert attempts == 1
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_call_fails_fast_on_wrapped_cli_connection_error_e2big(monkeypatch):
+    """Wrapped CLIConnectionError containing 'Argument list too long' must fail fast without retrying."""
+    import asyncio
+
+    import claude_agent_sdk
+
+    class FakeCLIConnectionError(Exception):
+        pass
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleeps.append(delay)
+
+    async def fake_query(prompt, options: _FakeOptions):
+        nonlocal attempts
+        attempts += 1
+        raise FakeCLIConnectionError("Failed to start Claude Code: [Errno 7] Argument list too long")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeAgentOptions", _FakeOptions)
+    monkeypatch.setattr(claude_agent_sdk, "AssistantMessage", _FakeAssistantMessage)
+    monkeypatch.setattr(claude_agent_sdk, "TextBlock", _FakeTextBlock)
+    monkeypatch.setattr(claude_agent_sdk, "ResultMessage", _FakeResultMessage)
+    monkeypatch.setattr(claude_agent_sdk, "query", fake_query)
+
+    with pytest.raises(FakeCLIConnectionError, match="Argument list too long"):
+        await _instantiate_provider().call(
+            messages=[{"role": "user", "content": "hi"}],
+            max_retries=4,
+            initial_backoff=1.0,
+            scope="reflect",
+        )
+
+    assert attempts == 1
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_call_streams_oversized_user_prompt_via_stdin(monkeypatch):
+    """A user prompt exceeding _MAX_ARGV_BYTES is streamed via AsyncIterable instead of a raw str."""
+    import claude_agent_sdk
+
+    from hindsight_api.engine.providers.claude_code_llm import _MAX_ARGV_BYTES
+
+    captured: dict[str, Any] = {}
+
+    async def fake_query(prompt, options: _FakeOptions):
+        captured["prompt_is_str"] = isinstance(prompt, str)
+        captured["system_prompt"] = options.system_prompt
+        items = [item async for item in prompt]
+        captured["streamed_items"] = items
+        yield _FakeAssistantMessage(content=[_FakeTextBlock(text="ok")])
+        yield _FakeResultMessage(subtype="success", is_error=False, result="ok")
+
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeAgentOptions", _FakeOptions)
+    monkeypatch.setattr(claude_agent_sdk, "AssistantMessage", _FakeAssistantMessage)
+    monkeypatch.setattr(claude_agent_sdk, "TextBlock", _FakeTextBlock)
+    monkeypatch.setattr(claude_agent_sdk, "ResultMessage", _FakeResultMessage)
+    monkeypatch.setattr(claude_agent_sdk, "query", fake_query)
+
+    big_user = "u" * (_MAX_ARGV_BYTES + 1024)
+    result = (
+        await _instantiate_provider().call(
+            messages=[
+                {"role": "system", "content": "short system"},
+                {"role": "user", "content": big_user},
+            ],
+            max_retries=0,
+            scope="reflect",
+        )
+    ).content
+
+    assert result == "ok"
+    assert captured["prompt_is_str"] is False
+    assert captured["system_prompt"] == "short system"
+    assert len(captured["streamed_items"]) == 1
+    assert captured["streamed_items"][0]["message"]["content"] == big_user
+
+
+@pytest.mark.asyncio
+async def test_call_folds_oversized_system_prompt_into_stdin_stream(monkeypatch):
+    """A system prompt exceeding _MAX_ARGV_BYTES is folded into the stdin stream so --system-prompt is empty."""
+    import claude_agent_sdk
+
+    from hindsight_api.engine.providers.claude_code_llm import _MAX_ARGV_BYTES
+
+    captured: dict[str, Any] = {}
+
+    async def fake_query(prompt, options: _FakeOptions):
+        captured["prompt_is_str"] = isinstance(prompt, str)
+        captured["system_prompt"] = options.system_prompt
+        items = [item async for item in prompt]
+        captured["streamed_content"] = items[0]["message"]["content"]
+        yield _FakeAssistantMessage(content=[_FakeTextBlock(text="ok")])
+        yield _FakeResultMessage(subtype="success", is_error=False, result="ok")
+
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeAgentOptions", _FakeOptions)
+    monkeypatch.setattr(claude_agent_sdk, "AssistantMessage", _FakeAssistantMessage)
+    monkeypatch.setattr(claude_agent_sdk, "TextBlock", _FakeTextBlock)
+    monkeypatch.setattr(claude_agent_sdk, "ResultMessage", _FakeResultMessage)
+    monkeypatch.setattr(claude_agent_sdk, "query", fake_query)
+
+    big_system = "s" * (_MAX_ARGV_BYTES + 2048)
+    result = (
+        await _instantiate_provider().call(
+            messages=[
+                {"role": "system", "content": big_system},
+                {"role": "user", "content": "hello"},
+            ],
+            max_retries=0,
+            scope="reflect",
+        )
+    ).content
+
+    assert result == "ok"
+    assert captured["prompt_is_str"] is False
+    assert captured["system_prompt"] is None
+    assert big_system in captured["streamed_content"]
+    assert "hello" in captured["streamed_content"]
+
+
+@pytest.mark.asyncio
+async def test_call_fails_fast_when_oversized_and_stdin_streaming_unsupported(monkeypatch):
+    """When stdin streaming is not supported, oversized payloads raise ClaudeCodePayloadTooLargeError immediately."""
+    import asyncio
+
+    import claude_agent_sdk
+
+    from hindsight_api.engine.providers.claude_code_llm import _MAX_ARGV_BYTES, ClaudeCodePayloadTooLargeError
+
+    calls = 0
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleeps.append(delay)
+
+    async def str_only_query(prompt: str, options: _FakeOptions):
+        nonlocal calls
+        calls += 1
+        yield _FakeResultMessage(subtype="success", is_error=False, result="ok")
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeAgentOptions", _FakeOptions)
+    monkeypatch.setattr(claude_agent_sdk, "AssistantMessage", _FakeAssistantMessage)
+    monkeypatch.setattr(claude_agent_sdk, "TextBlock", _FakeTextBlock)
+    monkeypatch.setattr(claude_agent_sdk, "ResultMessage", _FakeResultMessage)
+    monkeypatch.setattr(claude_agent_sdk, "query", str_only_query)
+
+    with pytest.raises(ClaudeCodePayloadTooLargeError, match="exceeds safe CLI argv limit"):
+        await _instantiate_provider().call(
+            messages=[{"role": "user", "content": "x" * (_MAX_ARGV_BYTES + 512)}],
+            max_retries=3,
+            scope="reflect",
+        )
+
+    assert calls == 0
+    assert sleeps == []

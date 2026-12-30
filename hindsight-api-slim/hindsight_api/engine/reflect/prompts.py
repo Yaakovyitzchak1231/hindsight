@@ -8,6 +8,7 @@ The reflect agent uses hierarchical retrieval:
 """
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
@@ -56,26 +57,137 @@ def _current_datetime_section(tz: tzinfo = timezone.utc) -> str:
     )
 
 
+_DIRECTIVE_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+
+#: Tags/scopes/keywords that mark a directive as global safety or mandatory behavioral,
+#: so directive budgeting/scoping never drops it.
+_MANDATORY_DIRECTIVE_TAGS = frozenset({"safety", "global", "mandatory", "security", "privacy", "policy"})
+_MANDATORY_DIRECTIVE_KEYWORDS = (
+    "safety",
+    "security",
+    "privacy",
+    "confidential",
+    "secret",
+    "pii",
+    "redact",
+    "forbidden",
+    "prohibited",
+    "never",
+    "must not",
+    "do not",
+    "policy",
+)
+
+
+def _is_mandatory_directive(directive: dict[str, Any]) -> bool:
+    """Return True if a directive is a global safety or mandatory behavioral rule."""
+    if directive.get("always_include") or directive.get("mandatory"):
+        return True
+    priority = str(directive.get("priority", "")).strip().lower()
+    if priority in {"high", "critical", "mandatory"}:
+        return True
+    scope = str(directive.get("scope", "")).strip().lower()
+    if scope in _MANDATORY_DIRECTIVE_TAGS:
+        return True
+    tags = directive.get("tags")
+    if isinstance(tags, (list, tuple, set, frozenset)):
+        if any(str(t).strip().lower() in _MANDATORY_DIRECTIVE_TAGS for t in tags):
+            return True
+    text = f"{directive.get('name', '')} {directive.get('content', '')}".lower()
+    return any(kw in text for kw in _MANDATORY_DIRECTIVE_KEYWORDS)
+
+
+def _directive_rule_text(directive: dict[str, Any]) -> str:
+    """Format a single directive dict as its rendered rule string, or '' if empty."""
+    name = directive.get("name", "")
+    content = directive.get("content", "")
+    if not content:
+        return ""
+    return f"**{name}**: {content}" if name else content
+
+
+def select_directives(
+    directives: list[dict[str, Any]],
+    *,
+    max_chars: int | None = None,
+    query: str | None = None,
+) -> list[dict[str, Any]]:
+    """Select directives within an optional character budget while always keeping safety/mandatory rules.
+
+    When ``max_chars`` is ``None`` (the default), all directives are returned unchanged in their
+    original order to preserve prompt-prefix caching across reflect turns.
+    When ``max_chars`` is set:
+      1. Global safety and mandatory behavioral directives are ALWAYS retained.
+      2. Remaining optional directives are ranked by lexical overlap with ``query`` (if given;
+         otherwise original order) and added while they fit within the remaining budget.
+      3. Selected directives are returned in their original relative order for stable numbering.
+    """
+    if not directives or max_chars is None:
+        return list(directives)
+
+    indexed = list(enumerate(directives))
+    mandatory_indices: list[int] = []
+    optional_items: list[tuple[int, dict[str, Any], int]] = []
+    used_chars = 0
+
+    for idx, d in indexed:
+        rule_len = len(_directive_rule_text(d))
+        if _is_mandatory_directive(d):
+            mandatory_indices.append(idx)
+            used_chars += rule_len
+        else:
+            optional_items.append((idx, d, rule_len))
+
+    remaining_budget = max(0, max_chars - used_chars)
+    selected_indices: set[int] = set(mandatory_indices)
+
+    if remaining_budget > 0 and optional_items:
+        query_tokens = set(_DIRECTIVE_TOKEN_RE.findall(query.lower())) if query else set()
+        if query_tokens:
+
+            def _score(item: tuple[int, dict[str, Any], int]) -> tuple[int, int]:
+                idx, d, _ = item
+                text = f"{d.get('name', '')} {d.get('content', '')}".lower()
+                tokens = set(_DIRECTIVE_TOKEN_RE.findall(text))
+                return (-len(tokens & query_tokens), idx)
+
+            ranked = sorted(optional_items, key=_score)
+        else:
+            ranked = optional_items
+
+        for idx, _d, rule_len in ranked:
+            if rule_len <= remaining_budget:
+                selected_indices.add(idx)
+                remaining_budget -= rule_len
+
+    return [d for idx, d in indexed if idx in selected_indices]
+
+
 def _extract_directive_rules(directives: list[dict[str, Any]]) -> list[str]:
     """Extract directive rules as a list of strings."""
     rules = []
     for directive in directives:
-        name = directive.get("name", "")
-        content = directive.get("content", "")
-        if content:
-            rules.append(f"**{name}**: {content}" if name else content)
+        rule = _directive_rule_text(directive)
+        if rule:
+            rules.append(rule)
     return rules
 
 
-def build_directives_section(directives: list[dict[str, Any]]) -> str:
-    """Build the directives section for the system prompt.
+def build_directives_section(
+    directives: list[dict[str, Any]],
+    *,
+    max_chars: int | None = None,
+    query: str | None = None,
+) -> str:
+    """Build the authoritative numbered directives section for the system prompt.
 
     Directives are hard rules that MUST be followed in all responses.
     """
     if not directives:
         return ""
 
-    rules = _extract_directive_rules(directives)
+    selected = select_directives(directives, max_chars=max_chars, query=query)
+    rules = _extract_directive_rules(selected)
     if not rules:
         return ""
 
@@ -85,8 +197,8 @@ def build_directives_section(directives: list[dict[str, Any]]) -> str:
         "",
     ]
 
-    for rule in rules:
-        parts.append(f"- {rule}")
+    for i, rule in enumerate(rules, 1):
+        parts.append(f"{i}. {rule}")
 
     parts.extend(
         [
@@ -99,33 +211,38 @@ def build_directives_section(directives: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-def build_directives_reminder(directives: list[dict[str, Any]]) -> str:
+def build_directives_reminder(
+    directives: list[dict[str, Any]],
+    *,
+    max_chars: int | None = None,
+    query: str | None = None,
+) -> str:
     """
-    Build a reminder section for directives to place at the end of the prompt.
+    Build a compact reminder section referencing the numbered directives in
+    ``## DIRECTIVES (MANDATORY)`` without repeating the full directive text verbatim.
 
     Args:
         directives: List of directive mental models with observations
+        max_chars: Optional character budget matching ``build_directives_section``
+        query: Optional query for relevance scoping matching ``build_directives_section``
     """
     if not directives:
         return ""
 
-    rules = _extract_directive_rules(directives)
+    selected = select_directives(directives, max_chars=max_chars, query=query)
+    rules = _extract_directive_rules(selected)
     if not rules:
         return ""
 
+    count = len(rules)
+    ref_range = "Directive 1" if count == 1 else f"Directives 1-{count}"
     parts = [
         "",
         "## REMINDER: MANDATORY DIRECTIVES",
-        "Before responding, ensure your answer complies with ALL of these directives:",
-        "",
+        f"Before responding, ensure your answer complies with ALL {count} mandatory directive(s) ({ref_range}) in `## DIRECTIVES (MANDATORY)` above.",
+        "Your response will be REJECTED if it violates any directive above.",
+        "Do NOT include any commentary about how you handled directives - just follow them.",
     ]
-
-    for i, rule in enumerate(rules, 1):
-        parts.append(f"{i}. {rule}")
-
-    parts.append("")
-    parts.append("Your response will be REJECTED if it violates any directive above.")
-    parts.append("Do NOT include any commentary about how you handled directives - just follow them.")
     return "\n".join(parts)
 
 
@@ -245,6 +362,9 @@ def build_system_prompt_for_tools(
     answer_ready: bool = False,
     include_recall: bool = True,
     include_expand: bool = True,
+    *,
+    max_directive_chars: int | None = None,
+    directive_query: str | None = None,
 ) -> str:
     """
     Build the system prompt for tool-calling reflect agent.
@@ -291,8 +411,11 @@ def build_system_prompt_for_tools(
     )
 
     # Inject directives after anti-hallucination rule
-    if directives:
-        parts.append(build_directives_section(directives))
+    active_directives = (
+        select_directives(directives, max_chars=max_directive_chars, query=directive_query) if directives else []
+    )
+    if active_directives:
+        parts.append(build_directives_section(active_directives))
 
     parts.extend(
         [
@@ -678,8 +801,8 @@ def build_system_prompt_for_tools(
         parts.append(f"\n## Additional Context\n{context}")
 
     # Add directive reminder at the END for recency effect
-    if directives:
-        parts.append(build_directives_reminder(directives))
+    if active_directives:
+        parts.append(build_directives_reminder(active_directives))
 
     return "\n".join(parts)
 
@@ -1252,6 +1375,9 @@ def build_final_system_prompt(
     llm_output_language: str | None = None,
     directives: list[dict[str, Any]] | None = None,
     tz: tzinfo = timezone.utc,
+    *,
+    max_directive_chars: int | None = None,
+    directive_query: str | None = None,
 ) -> str:
     """Build the final synthesis system prompt, using mission as role when set.
 
@@ -1276,15 +1402,18 @@ def build_final_system_prompt(
     # doubled every brace the model saw (#7688).
     role_section = mission.strip() if mission else _DEFAULT_FINAL_ROLE
 
-    parts = [build_directives_section(directives) if directives else ""]
+    active_directives = (
+        select_directives(directives, max_chars=max_directive_chars, query=directive_query) if directives else []
+    )
+    parts = [build_directives_section(active_directives) if active_directives else ""]
     parts.append(
         _FINAL_SYSTEM_PROMPT_BASE.format(
             role_section=role_section, grounding_boundary=_GROUNDING_BOUNDARY, no_ids_rule=NO_IDS_IN_TEXT_RULE
         )
     )
-    final_language_rule = _FINAL_LANGUAGE_RULE + (_FINAL_LANGUAGE_DIRECTIVES_PRECEDENCE if directives else "")
+    final_language_rule = _FINAL_LANGUAGE_RULE + (_FINAL_LANGUAGE_DIRECTIVES_PRECEDENCE if active_directives else "")
     parts.append(default_language_section(final_language_rule, llm_output_language))
-    parts.append(build_directives_reminder(directives) if directives else "")
+    parts.append(build_directives_reminder(active_directives) if active_directives else "")
     # Volatile "now" reference last, so the static/per-bank instructions above
     # remain a cacheable prefix and only this timestamp falls outside the cache.
     parts.append(_current_datetime_section(tz))

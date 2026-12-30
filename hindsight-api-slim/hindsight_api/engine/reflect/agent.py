@@ -792,6 +792,7 @@ async def _run_reflect_agent_inner(
         answer_as_document=answer_as_document,
         llm_output_language=llm_output_language,
         answer_ready=closing_step_answers,
+        abstain=abstain,
     )
     # When the closing step writes the answer, a free turn picks a search or answer_ready, never
     # done: its turn may be capped at 1024 (above), which would cut a page off.
@@ -1078,7 +1079,9 @@ async def _run_reflect_agent_inner(
                 max_completion_tokens=synthesis_max_completion_tokens,
                 # On a fallback chain, a closing reply that holds no readable answer goes
                 # to the next member before the re-asks below spend this one again (#7313).
-                accept_reply=lambda reply: _closing_done_usable(reply, answer_as_document),
+                # When abstain=True, a valid abstention (answer_found=False or empty answer)
+                # is usable and must not escalate to fallback.
+                accept_reply=lambda reply: _closing_done_usable(reply, answer_as_document, abstain=abstain),
             )
         except (OperationCancelledError, ReflectLLMCallLimitError):
             raise
@@ -1135,15 +1138,23 @@ async def _run_reflect_agent_inner(
         while True:
             reply = await _ask_for_done(feedback)
             closing = next((tc for tc in reply.tool_calls if _is_done_tool(tc.name)), None) if reply else None
+            # Valid abstentions return immediately before empty-answer re-ask runs.
+            if reply is not None and closing is not None and abstain:
+                try:
+                    closing_args = _done_arguments(closing, reply.finish_reason)
+                except DocumentSectionsInvalidError:
+                    closing_args = None
+                if closing_args is not None and _says_nothing(closing_args):
+                    return _abstained(iterations_completed)
             # Out of calls, a done with no answer is not asked again: an abstaining caller gets its
-            # empty answer below, any other fails on the missing answer.
+            # empty answer above, any other fails on the missing answer.
             if (
                 reply is not None
                 and closing is not None
                 and empty_answers < _MAX_EMPTY_ANSWER_REASKS
                 and not (call_cap is not None and call_cap.spent)
             ):
-                missing = _missing_done_answer(closing, reply.finish_reason, answer_as_document)
+                missing = _missing_done_answer(closing, reply.finish_reason, answer_as_document, abstain=abstain)
                 if missing:
                     empty_answers += 1
                     logger.warning(f"[REFLECT {reflect_id}] closing done carried no answer; asking once more")
@@ -1815,7 +1826,7 @@ async def _run_reflect_agent_inner(
                 not decision_orchestrated
                 or decision_model_failed
                 or answer_as_document
-                or _missing_done_answer(done_call, result.finish_reason, answer_as_document)
+                or _missing_done_answer(done_call, result.finish_reason, answer_as_document, abstain=abstain)
             ):
                 return await (_forced_final_synthesis if compacted else _finish)(iteration + 1)
 
@@ -2672,7 +2683,13 @@ _SEARCH_FIRST_ERROR = (
 def _says_nothing(args: dict[str, Any]) -> bool:
     """A ``done`` that reports nothing found, or carries neither an answer nor a document."""
     answer = args.get("answer")
-    return not _answer_found(args) or (not (isinstance(answer, str) and answer.strip()) and not args.get("document"))
+    markdown = args.get("markdown")
+    has_text = (
+        (isinstance(answer, str) and bool(answer.strip()))
+        or (isinstance(markdown, str) and bool(markdown.strip()))
+        or bool(args.get("document"))
+    )
+    return not _answer_found(args) or not has_text
 
 
 def _answer_found(args: dict[str, Any]) -> bool:
@@ -2704,12 +2721,16 @@ def _done_arguments(done_call: "LLMToolCall", finish_reason: str | None) -> dict
     return _decode_json_argument(args["_raw"], finish_reason)
 
 
-def _missing_done_answer(done_call: "LLMToolCall", finish_reason: str | None, as_document: bool) -> str | None:
+def _missing_done_answer(
+    done_call: "LLMToolCall", finish_reason: str | None, as_document: bool, *, abstain: bool = False
+) -> str | None:
     """Why ``done`` holds no answer, in words the model can fix; ``None`` if it holds one.
 
     The same reading ``_process_done_tool`` makes. A reply no schema held can leave the answer out:
     gpt-oss answered a forced ``done`` with ``answer_ready``'s lone ``answer_found`` (#6520). A payload
     that does not parse is not this case: its own re-ask handles it (``_done_arguments``).
+    When ``abstain=True``, an empty/not-found ``done`` where ``_says_nothing`` is true is a valid
+    abstention rather than a missing answer.
     """
     try:
         args = _done_arguments(done_call, finish_reason)
@@ -2718,15 +2739,17 @@ def _missing_done_answer(done_call: "LLMToolCall", finish_reason: str | None, as
     text = args.get("markdown") if isinstance(args.get("markdown"), str) else args.get("answer")
     if isinstance(text, str) and text.strip():
         return None
+    if abstain and _says_nothing(args):
+        return None
     field = "markdown" if as_document else "answer"
     return f"the call has no `{field}`: write the full answer in `{field}`, not only `answer_found`"
 
 
-def _closing_done_usable(reply: "LLMToolCallResult", as_document: bool) -> bool:
+def _closing_done_usable(reply: "LLMToolCallResult", as_document: bool, *, abstain: bool = False) -> bool:
     """Whether the closing step's reply names a ``done`` whose payload decodes and holds an answer.
 
     The same tests ``_finish`` applies before it re-asks; a fallback chain uses it
-    to try its next member first.
+    to try its next member first. When ``abstain=True``, a valid abstention is usable.
     """
     done_call = next((tc for tc in reply.tool_calls if _is_done_tool(tc.name)), None)
     if done_call is None:
@@ -2735,7 +2758,7 @@ def _closing_done_usable(reply: "LLMToolCallResult", as_document: bool) -> bool:
         _done_arguments(done_call, reply.finish_reason)
     except DocumentSectionsInvalidError:
         return False
-    return _missing_done_answer(done_call, reply.finish_reason, as_document) is None
+    return _missing_done_answer(done_call, reply.finish_reason, as_document, abstain=abstain) is None
 
 
 #: Upper bound on how many ids one of done's id fields may cite. Grammar-compiling

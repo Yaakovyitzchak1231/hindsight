@@ -310,7 +310,7 @@ _DIRECTIVES_HEADER = """\
 ## DIRECTIVES (MANDATORY)
 These are hard rules you MUST follow in ALL responses:
 
-- **No Competitors**: Never mention competitor names.
+1. **No Competitors**: Never mention competitor names.
 
 NEVER violate these directives, even if other context suggests otherwise.
 IMPORTANT: Do NOT explain or justify how you handled directives in your answer. Just follow them silently.
@@ -321,10 +321,7 @@ IMPORTANT: Do NOT explain or justify how you handled directives in your answer. 
 _DIRECTIVES_REMINDER = """
 
 ## REMINDER: MANDATORY DIRECTIVES
-Before responding, ensure your answer complies with ALL of these directives:
-
-1. **No Competitors**: Never mention competitor names.
-
+Before responding, ensure your answer complies with ALL 1 mandatory directive(s) (Directive 1) in `## DIRECTIVES (MANDATORY)` above.
 Your response will be REJECTED if it violates any directive above.
 Do NOT include any commentary about how you handled directives - just follow them.\
 """

@@ -147,3 +147,131 @@ async def test_an_empty_done_without_abstain_still_fails():
             max_iterations=3,
             evidence_is_sufficient_fn=AsyncMock(return_value=True),
         )
+
+
+class _ChainMember:
+    provider = "scripted"
+    model = "scripted-model"
+    _provider_impl = object()
+
+    def __init__(self, replies: list[LLMToolCallResult]):
+        self._replies = list(replies)
+        self.tool_calls_made: list[str] = []
+
+    async def call_with_tools(self, *, tool_choice, messages, **_):
+        self.tool_calls_made.append(tool_choice.function_name or tool_choice.mode.value)
+        idx = min(len(self.tool_calls_made) - 1, len(self._replies) - 1)
+        return self._replies[idx]
+
+    async def call(self, *, messages, **_):
+        return LLMCallResult(content=messages[-1]["content"], usage=TokenUsage(input_tokens=1, output_tokens=1))
+
+
+@pytest.mark.asyncio
+async def test_abstain_empty_done_skips_fallback_and_reask():
+    """Valid abstain=True closing done(answer='', answer_found=False) must be accepted on the
+    primary provider with zero fallback calls and zero empty-answer re-asks."""
+    from hindsight_api.config import LLMStrategyConfig
+    from hindsight_api.engine.multi_llm import MultiLLMProvider
+
+    search_obs = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="s1", name="search_observations", arguments={"query": "q"})],
+        finish_reason="tool_calls",
+    )
+    ready = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="r1", name="answer_ready", arguments={"answer_found": False})],
+        finish_reason="tool_calls",
+    )
+    primary = _ChainMember([search_obs, ready, _done("", found=False)])
+    fallback = _ChainMember([_done("should never be called", found=True)])
+    chain = MultiLLMProvider([primary, fallback], LLMStrategyConfig(mode="failover"))
+
+    # evidence_is_sufficient_fn=None forces the closing_step_answers (_finish -> _ask_for_done) path.
+    result = await run_reflect_agent(
+        llm_config=chain,
+        bank_id="b",
+        query="Does my change conflict with memory?",
+        bank_profile={"name": "T", "mission": ""},
+        search_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        read_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        search_observations_fn=_observations(),
+        recall_fn=AsyncMock(return_value={"memories": []}),
+        expand_fn=AsyncMock(return_value={"memories": []}),
+        has_mental_models=False,
+        include_observations=True,
+        include_recall=False,
+        budget="low",
+        max_iterations=3,
+        abstain=True,
+    )
+
+    assert result.abstained is True
+    assert result.text == ""
+    assert fallback.tool_calls_made == []
+    # Only one closing `done` call — no empty-answer re-ask loop.
+    assert primary.tool_calls_made.count("done") == 1
+
+
+@pytest.mark.asyncio
+async def test_non_abstain_empty_done_still_escalates_to_fallback():
+    """With abstain=False, an empty done() reply must still be rejected by _closing_done_usable
+    and escalated to the fallback member."""
+    from hindsight_api.config import LLMStrategyConfig
+    from hindsight_api.engine.multi_llm import MultiLLMProvider
+
+    search_obs = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="s1", name="search_observations", arguments={"query": "q"})],
+        finish_reason="tool_calls",
+    )
+    ready = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="r1", name="answer_ready", arguments={"answer_found": True})],
+        finish_reason="tool_calls",
+    )
+    primary = _ChainMember([search_obs, ready, _done("", found=False)])
+    fallback = _ChainMember([_done("Fallback provided the answer.", found=True)])
+    chain = MultiLLMProvider([primary, fallback], LLMStrategyConfig(mode="failover"))
+
+    result = await run_reflect_agent(
+        llm_config=chain,
+        bank_id="b",
+        query="What is the rule?",
+        bank_profile={"name": "T", "mission": ""},
+        search_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        read_mental_models_fn=AsyncMock(return_value={"mental_models": []}),
+        search_observations_fn=_observations(),
+        recall_fn=AsyncMock(return_value={"memories": []}),
+        expand_fn=AsyncMock(return_value={"memories": []}),
+        has_mental_models=False,
+        include_observations=True,
+        include_recall=False,
+        budget="low",
+        max_iterations=3,
+        abstain=False,
+    )
+
+    assert result.abstained is False
+    assert result.text == "Fallback provided the answer."
+    assert fallback.tool_calls_made == ["done"]
+
+
+def test_closing_done_usable_and_missing_done_answer_abstain_gating():
+    """Unit check for _closing_done_usable, _missing_done_answer, and _says_nothing."""
+    from hindsight_api.engine.reflect.agent import _closing_done_usable, _missing_done_answer, _says_nothing
+
+    empty_abstain = _done("", found=False)
+    empty_abstain_call = empty_abstain.tool_calls[0]
+
+    assert _closing_done_usable(empty_abstain, as_document=False, abstain=True) is True
+    assert _missing_done_answer(empty_abstain_call, "tool_calls", False, abstain=True) is None
+
+    assert _closing_done_usable(empty_abstain, as_document=False, abstain=False) is False
+    assert _missing_done_answer(empty_abstain_call, "tool_calls", False, abstain=False) is not None
+
+    malformed = LLMToolCallResult(
+        tool_calls=[LLMToolCall(id="d", name="done", arguments={"_raw": "not json"})],
+        finish_reason="stop",
+    )
+    assert _closing_done_usable(malformed, as_document=False, abstain=True) is False
+
+    # A valid markdown document must not be treated as saying nothing.
+    assert _says_nothing({"markdown": "# Title\n\nBody", "answer_found": True}) is False
