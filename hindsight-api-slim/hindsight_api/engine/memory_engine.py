@@ -11372,9 +11372,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # read while the ranking request runs, so they add no round trip: the reranker
                     # awaits them only once the ranking answers are in.
                     embeddings = None
-                    if request.dedup and getattr(reranker_instance.cross_encoder, "provider_name", None) == (
-                        DECISION_MODEL_RERANKER
-                    ):
+                    if request.dedup:
                         embeddings = asyncio.create_task(
                             self._candidate_embeddings(request.bank_id, [mc.retrieval.id for mc in merged_candidates])
                         )
@@ -11605,17 +11603,109 @@ class MemoryEngine(MemoryEngineInterface):
             # Step 5: Truncate to thinking_budget * 2 for token filtering
             rerank_limit = request.thinking_budget * 2
             top_scored = scored_results[:rerank_limit]
+            pre_trim_top_scored = top_scored
             log_buffer.append(f"  [5] Truncated to top {len(top_scored)} results")
 
-            # Step 5.5: Fetch chunks from top-scored results (before token filtering)
-            # Chunks are fetched independently of max_tokens filtering
+            # Resolve entities before Step 6 when include_entities is requested and
+            # max_tokens > 0 so select_facts_within_budget measures exact entity tokens
+            # in a single pass.
+            entity_fetch_duration = 0.0
+            fact_entity_map: dict[str, list[dict[str, Any]]] = {}  # unit_id -> list of {entity_id, canonical_name}
+            if request.include_entities and top_scored and request.max_tokens > 0:
+                entity_fetch_start = time.perf_counter()
+                unit_ids = [sr.id for sr in top_scored]
+                if unit_ids:
+                    from .memories import get_memories
+
+                    # A backend that resolves the unit->entity posting inline carries
+                    # each result's entity ids on the RetrievalResult (a list, possibly
+                    # empty); Postgres leaves them None and resolves them here. When every
+                    # result carries its ids we avoid re-fetching the memories: build the
+                    # map from the results themselves and resolve names in one Postgres
+                    # lookup — and when no result carries any entity (chunks mode) skip all
+                    # work, acquiring no connection at all.
+                    if all(sr.retrieval.entity_ids is not None for sr in top_scored):
+                        # Normalise ids to str once, here at the boundary: a store may
+                        # hand back UUIDs, and everything downstream (the union, the
+                        # membership test, the map keys) then speaks one type.
+                        ids_by_unit = {sr.id: [str(e) for e in (sr.retrieval.entity_ids or [])] for sr in top_scored}
+                        union = {e for ids in ids_by_unit.values() for e in ids}
+                        names: dict[str, str] = {}
+                        # Acquire a connection only when there is actually a name to
+                        # resolve — when no result carries any entity (chunks mode) we
+                        # touch Postgres not at all.
+                        if union:
+                            async with acquire_with_retry(backend) as entity_conn:
+                                names = await get_memories().resolve_entity_names(
+                                    conn=entity_conn, fq_table=fq_table, bank_id=request.bank_id, entity_ids=list(union)
+                                )
+                        fact_entity_map = _entity_map_from_results(ids_by_unit, names)
+                    else:
+                        async with acquire_with_retry(backend) as entity_conn:
+                            # The memory carries its own entity ids; the store resolves
+                            # them to names (observations inherit their sources') against
+                            # its own entity registry.
+                            fact_entity_map = await get_memories().entity_map_for_units(
+                                conn=entity_conn, fq_table=fq_table, bank_id=request.bank_id, unit_ids=unit_ids
+                            )
+                entity_fetch_duration = time.perf_counter() - entity_fetch_start
+
+            # Step 6: Token budget filtering (counts full serialized MemoryFact payload)
+            step_start = time.perf_counter()
+
+            entities_by_id = (
+                {
+                    sr.id: [e["canonical_name"] for e in fact_entity_map[sr.id]]
+                    for sr in top_scored
+                    if sr.id in fact_entity_map
+                }
+                if request.include_entities
+                else None
+            )
+            selection = select_facts_within_budget(
+                fact_ids_ordered=[sr.id for sr in top_scored],
+                text_by_id={sr.id: sr.retrieval.text for sr in top_scored},
+                max_tokens=request.max_tokens,
+                count_tokens=count_tokens,
+                context_by_id={sr.id: sr.retrieval.context for sr in top_scored},
+                metadata_by_id={sr.id: sr.retrieval.metadata for sr in top_scored},
+                tags_by_id={sr.id: sr.retrieval.tags for sr in top_scored},
+                entities_by_id=entities_by_id,
+            )
+            total_tokens = selection.total_tokens
+            selected_ids = set(selection.ids)
+            top_scored = [sr for sr in top_scored if sr.id in selected_ids]
+
+            step_duration = time.perf_counter() - step_start
+            truncated_note = " (truncated)" if selection.truncated else ""
+            log_buffer.append(
+                f"  [6] Token filtering: {len(top_scored)} results, {total_tokens}/{request.max_tokens} tokens"
+                f"{truncated_note} in {step_duration:.3f}s"
+            )
+
+            tracer.add_phase_metric(
+                "token_filtering",
+                step_duration,
+                {
+                    "results_selected": len(top_scored),
+                    "tokens_used": total_tokens,
+                    "max_tokens": request.max_tokens,
+                    "truncated": selection.truncated,
+                },
+            )
+
+            # Step 6.5: Fetch chunks for surviving facts (or pre-trim candidates when
+            # max_tokens <= 0 to preserve chunk-only recall from issue #364). Runs
+            # before source-fact enrichment so observation source_memory_ids writeback
+            # still avoids a duplicate database read below.
             chunks_dict = None
             total_chunk_tokens = 0
             chunk_fetch_start = time.perf_counter()
-            if request.include_chunks and top_scored:
+            chunk_candidates = pre_trim_top_scored if request.max_tokens <= 0 else top_scored
+            if request.include_chunks and chunk_candidates:
                 from .response_models import ChunkInfo
 
-                # Collect chunk_ids in order of fact relevance (preserving order from top_scored).
+                # Collect chunk_ids in order of fact relevance (preserving rank order).
                 # Observations have no direct chunk_id — use a placeholder so their source
                 # chunks end up at the observation's rank position, not appended at the end.
                 ordered_items: list[_ChunkSlot] = []
@@ -11625,7 +11715,7 @@ class MemoryEngine(MemoryEngineInterface):
                 # resolved them inline; ``None`` for one that did not, which is what decides
                 # below whether the observations have to be re-fetched to find them.
                 carried_sources: dict[str, list[str] | None] = {}
-                for sr in top_scored:
+                for sr in chunk_candidates:
                     chunk_id = sr.retrieval.chunk_id
                     if chunk_id and chunk_id not in seen_chunk_ids:
                         ordered_items.append(_ChunkSlot(id=chunk_id, is_observation=False))
@@ -11654,7 +11744,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # source-facts step below does not read them a second time.
                     _sources_read = _obs_chunks.sources_by_observation
                     if _sources_read is not None:
-                        for sr in top_scored:
+                        for sr in chunk_candidates:
                             if sr.retrieval.fact_type == "observation" and sr.id in _sources_read:
                                 sr.retrieval.source_memory_ids = _sources_read[sr.id]
                     for obs_id, cids in _obs_chunks.chunk_ids_by_observation.items():
@@ -11732,37 +11822,6 @@ class MemoryEngine(MemoryEngineInterface):
                     time.perf_counter() - chunk_fetch_start,
                     {"chunks_returned": len(chunks_dict or {}), "chunk_tokens": total_chunk_tokens},
                 )
-
-            # Step 6: Token budget filtering
-            step_start = time.perf_counter()
-
-            selection = select_facts_within_budget(
-                fact_ids_ordered=[sr.id for sr in top_scored],
-                text_by_id={sr.id: sr.retrieval.text for sr in top_scored},
-                max_tokens=request.max_tokens,
-                count_tokens=count_tokens,
-            )
-            total_tokens = selection.total_tokens
-            selected_ids = set(selection.ids)
-            top_scored = [sr for sr in top_scored if sr.id in selected_ids]
-
-            step_duration = time.perf_counter() - step_start
-            truncated_note = " (truncated)" if selection.truncated else ""
-            log_buffer.append(
-                f"  [6] Token filtering: {len(top_scored)} results, {total_tokens}/{request.max_tokens} tokens"
-                f"{truncated_note} in {step_duration:.3f}s"
-            )
-
-            tracer.add_phase_metric(
-                "token_filtering",
-                step_duration,
-                {
-                    "results_selected": len(top_scored),
-                    "tokens_used": total_tokens,
-                    "max_tokens": request.max_tokens,
-                    "truncated": selection.truncated,
-                },
-            )
 
             # Record visits + build the JSON-serializable result dicts. Timed as one
             # phase: the visit loop alone walks every scored result (issue #2361).
@@ -11886,6 +11945,9 @@ class MemoryEngine(MemoryEngineInterface):
                                 max_total_tokens=request.max_source_facts_tokens,
                                 max_tokens_per_observation=request.max_source_facts_tokens_per_observation,
                                 count_tokens=count_tokens,
+                                context_by_id={sid: r.context for sid, r in source_row_by_id.items()},
+                                metadata_by_id={sid: r.metadata for sid, r in source_row_by_id.items()},
+                                tags_by_id={sid: (r.tags or None) for sid, r in source_row_by_id.items()},
                             )
                             source_facts_truncated = selection.truncated
                             source_facts_dict = {
@@ -11901,49 +11963,9 @@ class MemoryEngine(MemoryEngineInterface):
                     {"source_facts_returned": len(source_facts_dict or {})},
                 )
 
-            # entity fetch + MemoryFact construction + entity-state build, timed together.
+            # MemoryFact construction + entity-state build, combined with the pre-Step-6
+            # entity fetch duration for the entity_build phase metric.
             entity_build_start = time.perf_counter()
-
-            # Get entities for each fact if include_entities is requested.
-            # The store resolves both a memory's direct entity postings and an
-            # observation's inherited-from-sources entities in one call.
-            fact_entity_map = {}  # unit_id -> list of {entity_id, canonical_name}
-            if request.include_entities and top_scored:
-                unit_ids = [sr.id for sr in top_scored]
-                if unit_ids:
-                    from .memories import get_memories
-
-                    # A backend that resolves the unit->entity posting inline carries
-                    # each result's entity ids on the RetrievalResult (a list, possibly
-                    # empty); Postgres leaves them None and resolves them here. When every
-                    # result carries its ids we avoid re-fetching the memories: build the
-                    # map from the results themselves and resolve names in one Postgres
-                    # lookup — and when no result carries any entity (chunks mode) skip all
-                    # work, acquiring no connection at all.
-                    if all(sr.retrieval.entity_ids is not None for sr in top_scored):
-                        # Normalise ids to str once, here at the boundary: a store may
-                        # hand back UUIDs, and everything downstream (the union, the
-                        # membership test, the map keys) then speaks one type.
-                        ids_by_unit = {sr.id: [str(e) for e in (sr.retrieval.entity_ids or [])] for sr in top_scored}
-                        union = {e for ids in ids_by_unit.values() for e in ids}
-                        names: dict[str, str] = {}
-                        # Acquire a connection only when there is actually a name to
-                        # resolve — when no result carries any entity (chunks mode) we
-                        # touch Postgres not at all.
-                        if union:
-                            async with acquire_with_retry(backend) as entity_conn:
-                                names = await get_memories().resolve_entity_names(
-                                    conn=entity_conn, fq_table=fq_table, bank_id=request.bank_id, entity_ids=list(union)
-                                )
-                        fact_entity_map = _entity_map_from_results(ids_by_unit, names)
-                    else:
-                        async with acquire_with_retry(backend) as entity_conn:
-                            # The memory carries its own entity ids; the store resolves
-                            # them to names (observations inherit their sources') against
-                            # its own entity registry.
-                            fact_entity_map = await get_memories().entity_map_for_units(
-                                conn=entity_conn, fq_table=fq_table, bank_id=request.bank_id, unit_ids=unit_ids
-                            )
 
             # Convert results to MemoryFact objects
             # Build per-result scores (final/reranker/semantic/text) keyed by id.
@@ -12019,7 +12041,7 @@ class MemoryEngine(MemoryEngineInterface):
 
             tracer.add_phase_metric(
                 "entity_build",
-                time.perf_counter() - entity_build_start,
+                entity_fetch_duration + (time.perf_counter() - entity_build_start),
                 {"entities_returned": len(entities_dict or {})},
             )
 

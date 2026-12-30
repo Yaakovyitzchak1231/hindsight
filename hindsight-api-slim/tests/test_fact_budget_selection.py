@@ -5,7 +5,7 @@ a run that matched something must never answer with nothing, and any budget skip
 must be reported so a caller can tell a truncated answer from an empty bank.
 """
 
-from hindsight_api.engine.fact_budget import select_facts_within_budget
+from hindsight_api.engine.fact_budget import select_facts_within_budget, serialize_fact_for_budget
 
 
 def _count_words(text: str) -> int:
@@ -109,3 +109,66 @@ class TestFloor:
         selection = _select({"rank-1": "a b c"}, max_tokens=-1)
 
         assert selection.ids == []
+
+
+class TestSerializedPayloadAccounting:
+    def test_counts_context_metadata_tags_and_entities(self):
+        """Budget accounting includes context, metadata, tags, and resolved entities."""
+        texts = {"rank-1": "hi", "rank-2": "hi"}
+        contexts = {"rank-1": "long conversation context with extra words", "rank-2": None}
+        metadata = {"rank-1": {"source": "slack", "channel": "eng"}, "rank-2": None}
+        tags = {"rank-1": ["team:core", "priority:high"], "rank-2": None}
+        entities = {"rank-1": ["Alice", "Bob"], "rank-2": None}
+
+        full_tokens = _count_words(
+            serialize_fact_for_budget(
+                texts["rank-1"],
+                context=contexts["rank-1"],
+                metadata=metadata["rank-1"],
+                tags=tags["rank-1"],
+                entities=entities["rank-1"],
+            )
+        )
+        assert full_tokens > _count_words(texts["rank-1"])
+
+        # Budget=2 fits both by text alone, but rank-1's full serialized payload exceeds it.
+        selection = select_facts_within_budget(
+            fact_ids_ordered=["rank-1", "rank-2"],
+            text_by_id=texts,
+            max_tokens=2,
+            count_tokens=_count_words,
+            context_by_id=contexts,
+            metadata_by_id=metadata,
+            tags_by_id=tags,
+            entities_by_id=entities,
+        )
+
+        assert selection.ids == ["rank-2"]
+        assert selection.total_tokens == 1
+        assert selection.total_tokens <= 2
+        assert selection.truncated is True
+
+    def test_single_fact_floor_reports_full_serialized_tokens(self):
+        """When every fact's serialized payload exceeds max_tokens, the floor keeps rank-1 and reports its full cost."""
+        texts = {"rank-1": "hi", "rank-2": "there"}
+        entities = {"rank-1": ["Alice", "Bob", "Charlie"], "rank-2": ["Dave", "Eve", "Frank"]}
+
+        expected_tokens = _count_words(serialize_fact_for_budget(texts["rank-1"], entities=entities["rank-1"]))
+        selection = select_facts_within_budget(
+            fact_ids_ordered=["rank-1", "rank-2"],
+            text_by_id=texts,
+            max_tokens=2,
+            count_tokens=_count_words,
+            entities_by_id=entities,
+        )
+
+        assert selection.ids == ["rank-1"]
+        assert selection.total_tokens == expected_tokens
+        assert selection.total_tokens > 2
+        assert selection.truncated is True
+
+    def test_plain_text_fact_without_extra_fields_is_not_inflated(self):
+        """Empty/None context, metadata, tags, and entities do not add JSON overhead."""
+        assert (
+            serialize_fact_for_budget("hello world", context=None, metadata={}, tags=[], entities=[]) == "hello world"
+        )

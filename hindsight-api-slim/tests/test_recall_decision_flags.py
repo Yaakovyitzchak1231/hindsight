@@ -108,33 +108,42 @@ def _candidate(unit_id: str, text: str) -> MergedCandidate:
     )
 
 
-async def test_a_reranker_without_prune_or_dedup_ignores_them():
-    """Asked of a cross-encoder, prune and dedup change nothing: a candidate scored 0.0 and a
-    repeated text both stay, in the same order, and the embeddings read is cancelled unawaited."""
+async def test_a_reranker_without_prune_ignores_prune_but_applies_dedup():
+    """Asked of a plain cross-encoder, prune still changes nothing (a 0.0-scored non-duplicate
+    survives), while dedup removes lower-ranked near-duplicates and consumes embeddings."""
     reranker = CrossEncoderReranker(cross_encoder=_CrossEncoder())
     candidates = [_candidate("a", "Marta likes sencha"), _candidate("b", "Marta likes sencha"), _candidate("c", "x")]
     plain = await reranker.rerank("q", candidates)
 
-    async def never() -> None:
-        raise AssertionError("dedup read the embeddings for a cross-encoder")
+    # Prune alone does not drop the 0.0-scored candidate or duplicates.
+    pruned_only = await reranker.rerank("q", candidates, prune=True, dedup=False)
+    assert [(r.id, r.weight) for r in pruned_only.results] == [(r.id, r.weight) for r in plain.results]
+    assert pruned_only.results[-1].weight == 0.0
 
-    embeddings = asyncio.create_task(never())
+    # Dedup removes near-duplicate "b" while keeping non-duplicate "c" even with weight 0.0.
+    async def read_embeddings() -> dict[str, np.ndarray]:
+        return {
+            "a": np.array([1.0, 0.0]),
+            "b": np.array([1.0, 0.0]),
+            "c": np.array([0.0, 1.0]),
+        }
+
+    embeddings = asyncio.create_task(read_embeddings())
     flagged = await reranker.rerank("q", candidates, prune=True, dedup=True, embeddings=embeddings)
 
-    assert [(r.id, r.weight) for r in flagged.results] == [(r.id, r.weight) for r in plain.results]
-    assert [r.id for r in flagged.results] == ["a", "b", "c"]
+    assert [r.id for r in flagged.results] == ["a", "c"]
     assert flagged.results[-1].weight == 0.0
-    with pytest.raises(asyncio.CancelledError):
-        await embeddings
+    assert embeddings.done() and not embeddings.cancelled()
 
 
 @pytest.mark.memory_backend_incompatible
-async def test_recall_with_prune_and_dedup_on_a_cross_encoder_returns_the_same(
+async def test_recall_with_prune_and_dedup_on_a_cross_encoder_dedups_and_reads_embeddings(
     memory_no_llm_verify: MemoryEngine, monkeypatch
 ):
-    """End to end through recall: same results as without the flags, and no embeddings read."""
+    """End to end through recall: dedup prefetches candidate embeddings and removes near-duplicates
+    on plain cross-encoders too, while prune remains a no-op."""
     engine = memory_no_llm_verify
-    bank_id = f"test-flags-ignored-{uuid.uuid4().hex[:8]}"
+    bank_id = f"test-flags-dedup-{uuid.uuid4().hex[:8]}"
     await engine.ensure_bank_profile(bank_id, request_context=RC)
     await engine.retain_batch_async(
         bank_id=bank_id,
@@ -143,14 +152,18 @@ async def test_recall_with_prune_and_dedup_on_a_cross_encoder_returns_the_same(
     )
     monkeypatch.setattr(engine._cross_encoder_reranker, "cross_encoder", _CrossEncoder())
 
-    async def no_read(*args, **kwargs):
-        raise AssertionError("dedup read the embeddings for a cross-encoder")
+    read_calls = 0
+    orig_read = engine._candidate_embeddings
 
-    monkeypatch.setattr(engine, "_candidate_embeddings", no_read)
+    async def spy_read(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return await orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_candidate_embeddings", spy_read)
     plain = await engine.recall_async(bank_id=bank_id, query="tea", request_context=RC)
+    assert read_calls == 0
     flagged = await engine.recall_async(bank_id=bank_id, query="tea", request_context=RC, prune=True, dedup=True)
+    assert read_calls == 1
     assert plain.results
-    # Same memories back. Not the same order: candidates that tie in retrieval arrive
-    # in no fixed order, and this stub scores by position (#7548). Order through the
-    # reranker is pinned by test_a_reranker_without_prune_or_dedup_ignores_them.
-    assert sorted(r.id for r in flagged.results) == sorted(r.id for r in plain.results)
+    assert len(flagged.results) < len(plain.results)

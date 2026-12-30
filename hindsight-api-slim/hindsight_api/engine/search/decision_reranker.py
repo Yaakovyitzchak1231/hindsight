@@ -87,6 +87,7 @@ class DecisionModelReranker(CrossEncoderModel):
 
     # Its decision-model requests are traced one by one; a rerank row would count them twice.
     traces_calls = False
+    outputs_probabilities: bool = True
 
     def __init__(self, client: DecisionModel):
         # The shared engine (decision_model.decision_engine("recall")), injected.
@@ -187,6 +188,7 @@ class ListwiseDecisionReranker(CrossEncoderModel):
 
     # Its decision-model requests are traced one by one; a rerank row would count them twice.
     traces_calls = False
+    outputs_probabilities: bool = True
 
     def __init__(self, client: DecisionModel, *, prune: bool = False):
         self._client = client
