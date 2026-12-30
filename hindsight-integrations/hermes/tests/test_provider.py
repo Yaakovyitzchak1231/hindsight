@@ -10,9 +10,8 @@ import threading
 import time
 from types import SimpleNamespace
 
-import pytest
-
 import hindsight_hermes as plugin
+import pytest
 from conftest import FakeClient, FakeRecallResponse, FakeReflectResponse, FakeResult
 from hindsight_client_api.exceptions import NotFoundException
 
@@ -1726,3 +1725,55 @@ def test_a_checkpoint_keeps_a_row_that_is_not_a_message():
         "odd row",
         {"role": "user", "content": "hi"},
     ]
+
+
+def test_recheck_endpoint_bypasses_cached_version_and_reloads_config(provider, hermes_env, monkeypatch):
+    """Cached version results must not block _recheck_endpoint from detecting a broken endpoint
+    after repeated 404s and reloading the corrected URL/key from config."""
+    import urllib.error
+
+    old_url = "http://old-endpoint.example:8888"
+    new_url = "http://fixed-endpoint.example:8888"
+
+    # Prime the version cache with a previously valid answer for old_url.
+    with plugin._version_probe_lock:
+        plugin._version_probe_cache[(old_url, plugin._api_key_fingerprint("old-key"))] = "0.5.0"
+
+    # Now old_url serves 404 on every version path (no longer a Hindsight API).
+    def fake_open(req, *, timeout, **_):
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(plugin, "open_credentialed_url", fake_open)
+
+    instance, _ = provider(
+        {"mode": "cloud", "api_url": old_url, "apiKey": "old-key", "prefetch_waits_for_retain": False}
+    )
+    try:
+        # Update config on disk with the corrected endpoint URL and key.
+        cfg_path = hermes_env / "hindsight" / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["api_url"] = new_url
+        cfg["apiKey"] = "new-key"
+        cfg_path.write_text(json.dumps(cfg))
+
+        monkeypatch.setattr(instance, "_get_client", lambda: FakeClient())
+        monkeypatch.setattr(instance, "_resend_unsent_retains", lambda: None)
+
+        instance._recheck_endpoint()
+        assert instance._api_url == new_url
+        assert instance._api_key == "new-key"
+    finally:
+        instance.shutdown()
+
+
+def test_system_prompt_block_survives_client_creation_failure_with_session_context(provider, monkeypatch):
+    """If _get_client() fails while loading optional session_context, system_prompt_block must
+    skip the context with a warning and still return normal prompt guidance."""
+    instance, _ = provider({"session_context": ["page:overview"]})
+    try:
+        monkeypatch.setattr(instance, "_get_client", lambda: (_ for _ in ()).throw(RuntimeError("daemon stopped")))
+        block = instance.system_prompt_block()
+        assert "# Hindsight Memory" in block
+        assert "# Hindsight Session Context" not in block
+    finally:
+        instance.shutdown()

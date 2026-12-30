@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
 import threading
+import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-import pytest
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import hindsight_hermes as plugin
+import pytest
 
 
 class _Sessions:
@@ -291,7 +291,9 @@ def test_the_tool_result_hook_reaches_only_the_chat_the_call_came_from(provider,
     out = plugin._on_tool_result("terminal", {}, "a-out", tool_call_id="a1", session_id="s-a")
     assert out.startswith("a-out") and "For A only." in out
     assert a._session_link.flush(timeout=2.0)
-    assert any(b["path"].endswith("/sessions/s-a") and any("a1" in m["id"] for m in b["messages"]) for b in server.bodies)
+    assert any(
+        b["path"].endswith("/sessions/s-a") and any("a1" in m["id"] for m in b["messages"]) for b in server.bodies
+    )
     # An older Hermes names no session: with two turns running, the call goes nowhere.
     assert b._session_link.flush(timeout=2.0)
     calls = len(server.bodies)
@@ -422,22 +424,61 @@ def test_tool_output_leaves_the_machine_only_when_the_user_turns_it_on(provider,
 
 
 def test_the_session_and_the_version_check_open_urls_without_forwarding_the_key(provider, server, monkeypatch):
-    """A redirect must not carry the API key to another host: every request goes through Hermes' opener."""
+    """A cross-origin redirect must not carry the API key to another host for either sessions or version checks."""
+    target_auth_headers: list[str | None] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            target_auth_headers.append(self.headers.get("Authorization"))
+            data = b'{"thoughts": [], "checking": false}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    target_httpd = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    threading.Thread(target=target_httpd.serve_forever, daemon=True).start()
+    target_url = f"http://127.0.0.1:{target_httpd.server_port}"
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(307)
+            self.send_header("Location", f"{target_url}{self.path}")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    redirect_httpd = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    threading.Thread(target=redirect_httpd.serve_forever, daemon=True).start()
+    redirect_url = f"http://127.0.0.1:{redirect_httpd.server_port}"
+
     opened = []
 
     def recording(req, *, timeout, **_):
         opened.append(req.full_url)
         return urllib.request.urlopen(req, timeout=timeout)
 
-    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", recording)
     monkeypatch.setattr(plugin, "open_credentialed_url", recording)
-    instance, _ = _session_provider(provider, server)
-    instance.sync_turn("hello", "hi")
-    instance.shutdown()
-    # The stand-in serves only the sessions POST: the probe finds no version, after opening every path.
-    with pytest.raises(plugin._VersionProbeUnreachable):
-        plugin._fetch_hindsight_api_version(server.url, "key")
-    assert any("/sessions/" in url for url in opened) and any(url.endswith("/version") for url in opened)
+    try:
+        instance, _ = provider(
+            {"sessions_api": True, "thoughts": True, "api_url": redirect_url, "bank_id": "team", "api_key": "secret-k"}
+        )
+        instance.sync_turn("hello", "hi")
+        instance.shutdown()
+        assert target_auth_headers == [None], "Authorization header leaked across cross-origin redirect"
+        # The stand-in serves only the sessions POST: the probe finds no version, after opening every path.
+        with pytest.raises(plugin._VersionProbeUnreachable):
+            plugin._fetch_hindsight_api_version(server.url, "key")
+        assert any(url.endswith("/version") for url in opened)
+    finally:
+        redirect_httpd.shutdown()
+        target_httpd.shutdown()
 
 
 def test_extra_write_banks_still_get_every_turn_the_session_saves(provider, server):
@@ -451,33 +492,31 @@ def test_extra_write_banks_still_get_every_turn_the_session_saves(provider, serv
     assert "Fix the rounding" in client.retains[0]["items"][0]["content"]
 
 
-def test_on_turn_start_and_on_tool_result_return_immediately_when_endpoint_is_slow(provider, monkeypatch):
+def test_on_turn_start_and_on_tool_result_return_immediately_when_endpoint_is_slow(provider):
     """on_turn_start and on_tool_result must enqueue asynchronously and return immediately even when
-    the Hindsight endpoint stalls, while preserving FIFO delivery order once reachable."""
-    import time
-
+    the Hindsight endpoint stalls, preserving FIFO delivery order without spawning per-session threads."""
     release = threading.Event()
     received: list[list[str]] = []
 
-    def slow_open(req, *, timeout, **_):
-        body = json.loads(req.data.decode("utf-8"))
-        release.wait(timeout=5.0)
-        received.append([m["id"] for m in body["messages"]])
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            release.wait(timeout=5.0)
+            received.append([m["id"] for m in body["messages"]])
+            data = b'{"thoughts": [], "checking": false}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
-        class _Resp:
-            def __enter__(self):
-                return self
+        def log_message(self, *args):
+            pass
 
-            def __exit__(self, *exc):
-                return False
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_port}"
 
-            def read(self):
-                return b'{"thoughts": [], "checking": false}'
-
-        return _Resp()
-
-    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", slow_open)
-    instance, _ = provider({"sessions_api": True, "thoughts": True, "api_url": "http://127.0.0.1:9", "bank_id": "team"})
+    instance, _ = provider({"sessions_api": True, "thoughts": True, "api_url": url, "bank_id": "team"})
     try:
         t0 = time.monotonic()
         instance.on_turn_start(1, "Start turn")
@@ -485,6 +524,8 @@ def test_on_turn_start_and_on_tool_result_return_immediately_when_endpoint_is_sl
         assert instance.on_tool_result("terminal", {"command": "pwd"}, "out2", tool_call_id="c2") is None
         elapsed = time.monotonic() - t0
         assert elapsed < 0.25, f"Live hooks blocked the calling thread for {elapsed:.3f}s"
+        # No per-session worker thread should be spawned.
+        assert not any(t.name.startswith("hindsight-session-") for t in threading.enumerate())
 
         release.set()
         assert instance._session_link.flush(timeout=2.0)
@@ -496,23 +537,33 @@ def test_on_turn_start_and_on_tool_result_return_immediately_when_endpoint_is_sl
     finally:
         release.set()
         instance.shutdown()
+        httpd.shutdown()
 
 
-def test_session_link_bounds_async_queue_when_backend_is_stalled(monkeypatch):
+def test_session_link_bounds_async_queue_when_backend_is_stalled():
     """An offline/stalled backend must not cause unbounded memory growth in SessionLink's queue."""
     from hindsight_hermes.sessions import SessionLink, SessionOptions
 
     release = threading.Event()
     started = threading.Event()
 
-    def blocked_open(req, *, timeout, **_):
-        started.set()
-        release.wait(timeout=5.0)
-        raise OSError("offline")
+    class BlockedHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            _ = self.rfile.read(int(self.headers["Content-Length"]))
+            started.set()
+            release.wait(timeout=5.0)
+            self.send_response(503)
+            self.end_headers()
 
-    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", blocked_open)
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), BlockedHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_port}"
+
     link = SessionLink(
-        api_url="http://127.0.0.1:9",
+        api_url=url,
         api_key="",
         bank_id="team",
         session_id="s-bounded",
@@ -529,29 +580,173 @@ def test_session_link_bounds_async_queue_when_backend_is_stalled(monkeypatch):
     finally:
         release.set()
         link.close(timeout=2.0)
+        httpd.shutdown()
 
 
-def test_sync_session_turn_bounds_timeout_below_background_stall_threshold(provider, monkeypatch):
-    """_sync_session_turn must cap each link.append attempt and total timeout strictly below
-    Hermes' 30s _BACKGROUND_CALL_STALL_S threshold instead of stalling for 2x120s=240s."""
-    recorded_timeouts: list[float] = []
+def test_sync_session_turn_enforces_wall_clock_deadline_on_trickling_response(provider, monkeypatch):
+    """_sync_session_turn must enforce a total wall-clock deadline even when a slow server trickles
+    bytes continuously within any per-socket read timeout."""
+    stop = threading.Event()
 
-    def failing_open(req, *, timeout, **_):
-        recorded_timeouts.append(timeout)
-        raise TimeoutError("simulated stall")
+    class TricklingHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            _ = self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "10000")
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"thoughts": [')
+                self.wfile.flush()
+                for _ in range(100):
+                    if stop.is_set():
+                        return
+                    time.sleep(0.05)
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+            except OSError:
+                pass
 
-    monkeypatch.setattr(plugin.sessions, "open_credentialed_url", failing_open)
-    instance, _ = provider({"sessions_api": True, "api_url": "http://127.0.0.1:9", "bank_id": "team", "timeout": 120})
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), TricklingHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_port}"
+
+    monkeypatch.setattr(plugin, "_SESSION_TURN_APPEND_TIMEOUT_S", 0.25)
+    monkeypatch.setattr(plugin, "_SESSION_TURN_TOTAL_TIMEOUT_S", 0.6)
+    monkeypatch.setattr(plugin, "_SESSION_QUEUE_FLUSH_TIMEOUT_S", 0.1)
+    instance, _ = provider({"sessions_api": True, "api_url": url, "bank_id": "team", "timeout": 120})
     try:
+        t0 = time.monotonic()
         instance._sync_session_turn(
             [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
             None,
         )
-        assert len(recorded_timeouts) == 2
-        assert all(t <= plugin._SESSION_TURN_APPEND_TIMEOUT_S for t in recorded_timeouts)
-        assert sum(recorded_timeouts) + plugin._SESSION_QUEUE_FLUSH_TIMEOUT_S < 30.0
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.2, f"_sync_session_turn stalled for {elapsed:.2f}s despite 0.6s total deadline"
     finally:
+        stop.set()
         instance.shutdown()
+        httpd.shutdown()
+
+
+def test_in_flight_tool_call_on_flush_timeout_uses_matching_ids_at_turn_end(provider, monkeypatch):
+    """When a live tool append is still running when _sync_session_turn's flush times out, the
+    finished turn must resend that call and result under matching t<turn>:call:<id> / t<turn>:result:<id>
+    IDs so the server deduplicates instead of saving both a live copy and a positional copy."""
+    release_live = threading.Event()
+    live_started = threading.Event()
+    received_batches: list[dict] = []
+
+    class SplitHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            is_live_call = any(":call:c1" in m.get("id", "") for m in body.get("messages", [])) and not body.get(
+                "turn_end"
+            )
+            if is_live_call:
+                live_started.set()
+                release_live.wait(timeout=5.0)
+            received_batches.append(body)
+            data = b'{"thoughts": [], "checking": false}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), SplitHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_port}"
+
+    monkeypatch.setattr(plugin, "_SESSION_QUEUE_FLUSH_TIMEOUT_S", 0.05)
+    instance, _ = provider({"sessions_api": True, "thoughts": True, "api_url": url, "bank_id": "team"})
+    try:
+        instance.on_turn_start(1, "Check files")
+        assert instance._session_link.flush(timeout=2.0)
+        instance.on_tool_result("terminal", {"command": "ls"}, "pay.py", tool_call_id="c1")
+        assert live_started.wait(timeout=2.0)
+
+        transcript = [
+            {"role": "user", "content": "Check files"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "pay.py"},
+            {"role": "assistant", "content": "Found pay.py."},
+        ]
+        # Flush times out while c1 is still in flight; turn end sends matching call/result IDs.
+        instance._sync_session_turn(transcript, None)
+        release_live.set()
+        assert instance._session_link.flush(timeout=2.0)
+
+        turn_end_batch = next(b for b in received_batches if b.get("turn_end"))
+        live_batch = next(
+            b for b in received_batches if not b.get("turn_end") and any(":call:c1" in m["id"] for m in b["messages"])
+        )
+        assert _ids(live_batch["messages"]) == ["t1:call:c1", "t1:result:c1"]
+        assert _ids(turn_end_batch["messages"]) == ["t1:0", "t1:call:c1", "t1:result:c1", "t1:3"]
+    finally:
+        release_live.set()
+        instance.shutdown()
+        httpd.shutdown()
+
+
+def test_already_acked_thought_from_in_flight_request_is_not_redelivered(provider):
+    """If an in-flight request captured an older acked_thought and returns a thought after
+    pop_thoughts() already delivered it, SessionLink must drop seq <= _acked under _lock."""
+    release_second = threading.Event()
+    second_started = threading.Event()
+    call_count = 0
+
+    class RacingThoughtHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            nonlocal call_count
+            _ = self.rfile.read(int(self.headers["Content-Length"]))
+            call_count += 1
+            if call_count == 2:
+                second_started.set()
+                release_second.wait(timeout=5.0)
+            # Both requests return thought seq=5 (simulating request 2 having captured acked_thought=0).
+            data = json.dumps(
+                {"thoughts": [{"seq": 5, "text": "Do not repeat me.", "source": {}}], "checking": False}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), RacingThoughtHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_port}"
+
+    instance, _ = provider({"sessions_api": True, "thoughts": True, "api_url": url, "bank_id": "team"})
+    try:
+        instance.on_turn_start(1, "Start")
+        assert instance._session_link.flush(timeout=2.0)
+        # Queue request 2 before popping thought seq=5; request 2 starts with acked_thought=0.
+        instance._session_link.enqueue_append([{"id": "m2", "role": "user", "content": "mid"}])
+        assert second_started.wait(timeout=2.0)
+        delivered = instance._session_link.pop_thoughts()
+        assert [t.seq for t in delivered] == [5]
+
+        # Now request 2 finishes and returns seq=5 again — it must be dropped because _acked is already 5.
+        release_second.set()
+        assert instance._session_link.flush(timeout=2.0)
+        assert instance._session_link.pop_thoughts() == []
+    finally:
+        release_second.set()
+        instance.shutdown()
+        httpd.shutdown()
 
 
 def test_session_options_propagate_full_metadata_and_lineage_tags(provider, server):

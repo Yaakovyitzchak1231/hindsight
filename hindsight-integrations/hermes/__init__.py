@@ -62,7 +62,7 @@ from .embedded import (
     _start_daemon,
     _stop_daemon,
 )
-from .sessions import SessionLink, SessionOptions, thoughts_block, tool_call_messages, turn_messages
+from .sessions import SessionHTTPError, SessionLink, SessionOptions, thoughts_block, tool_call_messages, turn_messages
 from .settings import (
     _DEFAULT_API_URL,
     _DEFAULT_IDLE_TIMEOUT,
@@ -78,6 +78,7 @@ from .settings import (
     _VALID_BUDGETS,
     ChatScope,
     ResolvedConfig,
+    SessionContextRef,
     _compile_line_patterns,
     _daemon_llm_provider,
     _discover_cwd_bank_id,
@@ -474,8 +475,25 @@ def _api_key_fingerprint(api_key: str | None) -> str | None:
         return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
 
 
+@dataclass(frozen=True)
+class _VersionProbeOutcome:
+    status: str  # "ok", "miss", or "unanswered"
+    version: str | None = None
+
+
+@dataclass(frozen=True)
+class _SessionContextFetchResult:
+    doc: Any = None
+    content: str | None = None
+    error: Exception | None = None
+
+
 def _fetch_hindsight_api_version(
-    api_url: str, api_key: str | None = None, timeout: float = _VERSION_PROBE_TIMEOUT_S
+    api_url: str,
+    api_key: str | None = None,
+    timeout: float = _VERSION_PROBE_TIMEOUT_S,
+    *,
+    use_cache: bool = True,
 ) -> str | None:
     """The server's version, or None when it answered without one (an API older than /version).
 
@@ -485,7 +503,9 @@ def _fetch_hindsight_api_version(
       to whatever else it fronts, whose 404 read as "no version" (same order as coding-agents, #5286).
     - ``/api/version`` last: a proxy that fronts the control plane at the root answers there with the
       API's own version, which it relays (#6137).
-    Caches valid answers per ``(api_url, api_key_fingerprint)``; never caches unreachable outcomes.
+    Caches valid answers per ``(api_url, api_key_fingerprint)`` when ``use_cache=True``; pass
+    ``use_cache=False`` for endpoint recovery probes that must bypass cached versions and refresh
+    the cache with the live answer. Never caches unreachable outcomes.
     Raises ``_VersionProbeUnreachable`` when no version came back and any path failed to answer
     (connection error, timeout, 5xx), so the caller can tell "unknown" from "old": only a 4xx or a
     versionless body from every path means the server is old.
@@ -496,9 +516,10 @@ def _fetch_hindsight_api_version(
     if not api_url:
         return None
     cache_key = (api_url, _api_key_fingerprint(api_key))
-    with _version_probe_lock:
-        if cache_key in _version_probe_cache:
-            return _version_probe_cache[cache_key]
+    if use_cache:
+        with _version_probe_lock:
+            if cache_key in _version_probe_cache:
+                return _version_probe_cache[cache_key]
 
     headers = {"User-Agent": _USER_AGENT}
     if api_key:
@@ -506,28 +527,27 @@ def _fetch_hindsight_api_version(
 
     base = api_url.rstrip("/")
     cond = threading.Condition()
-    # Per-path outcome: None (pending), ("ok", version), ("miss", None), or ("unanswered", None).
-    outcomes: list[tuple[str, str | None] | None] = [None] * len(_VERSION_PROBE_PATHS)
+    outcomes: list[_VersionProbeOutcome | None] = [None] * len(_VERSION_PROBE_PATHS)
 
     def _probe(index: int, path: str) -> None:
         url = base + path
-        outcome: tuple[str, str | None]
+        outcome: _VersionProbeOutcome
         try:
             # Hermes' opener: a redirect to another host does not get the Authorization header (the API key).
             with open_credentialed_url(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
                 data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))  # capped (#5598)
         except urllib.error.HTTPError as exc:
-            outcome = ("unanswered", None) if exc.code >= 500 else ("miss", None)
+            outcome = _VersionProbeOutcome("unanswered" if exc.code >= 500 else "miss")
             logger.debug("Hindsight version probe %s answered %s", url, exc.code)
         except ValueError as exc:  # not our JSON (an HTML page behind a proxy): an answer, not an outage
-            outcome = ("miss", None)
+            outcome = _VersionProbeOutcome("miss")
             logger.debug("Hindsight version probe %s returned no JSON: %s", url, exc)
         except Exception as exc:
-            outcome = ("unanswered", None)
+            outcome = _VersionProbeOutcome("unanswered")
             logger.debug("Hindsight version probe failed for %s: %s", url, exc)
         else:
             version = (data.get("version") or data.get("api_version")) if isinstance(data, dict) else None
-            outcome = ("ok", str(version)) if version else ("miss", None)
+            outcome = _VersionProbeOutcome("ok", str(version)) if version else _VersionProbeOutcome("miss")
         with cond:
             outcomes[index] = outcome
             cond.notify_all()
@@ -546,8 +566,8 @@ def _fetch_hindsight_api_version(
                 if item is None:
                     all_prior_done = False
                     break
-                if item[0] == "ok":
-                    decided_version = item[1]
+                if item.status == "ok":
+                    decided_version = item.version
                     break
             if decided_version is not None or all_prior_done:
                 break
@@ -558,16 +578,22 @@ def _fetch_hindsight_api_version(
         snapshot = list(outcomes)
 
     for item in snapshot:
-        if item is not None and item[0] == "ok":
-            version = item[1]
+        if item is not None and item.status == "ok":
+            version = item.version
             with _version_probe_lock:
-                return _version_probe_cache.setdefault(cache_key, version)
+                if use_cache:
+                    return _version_probe_cache.setdefault(cache_key, version)
+                _version_probe_cache[cache_key] = version
+                return version
 
-    if any(item is None or item[0] == "unanswered" for item in snapshot):
+    if any(item is None or item.status == "unanswered" for item in snapshot):
         raise _VersionProbeUnreachable(api_url)
 
     with _version_probe_lock:
-        return _version_probe_cache.setdefault(cache_key, None)
+        if use_cache:
+            return _version_probe_cache.setdefault(cache_key, None)
+        _version_probe_cache[cache_key] = None
+        return None
 
 
 def _check_api_supports_update_mode_append(api_url: str, api_key: str | None = None) -> bool:
@@ -1046,10 +1072,16 @@ _SESSION_CONTEXT_TIMEOUT = 5.0
 def _session_never_stored(exc: Exception) -> bool:
     """A session send the server certainly did not store: an error reply, or no connection at all.
     A timeout is not one: the server may have stored it."""
-    if isinstance(exc, urllib.error.HTTPError):
+    if isinstance(exc, (urllib.error.HTTPError, SessionHTTPError)):
         return True
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    return isinstance(reason, ConnectionError)
+    if isinstance(reason, ConnectionError):
+        return True
+    # aiohttp connection/response errors (avoid top-level import cost when sessions_api is unused)
+    exc_mod = type(exc).__module__
+    if exc_mod.startswith("aiohttp") and type(exc).__name__ in ("ClientConnectorError", "ClientResponseError"):
+        return True
+    return False
 
 
 # How long a queued mid-turn live-session send waits before timing out on its background worker.
@@ -1879,6 +1911,10 @@ class HindsightMemoryProvider(MemoryProvider):
         # A blocking probe (up to 5s) on the writer thread, so saves queued behind it wait: accepted,
         # as for the append probe, because it runs at most once a minute and only after 404s in a row.
         try:
+            # Always bypass the version cache on endpoint recovery: a previously valid URL may now
+            # serve something else, and we must re-check live so the writer can reload URL/key.
+            with _version_probe_lock:
+                _version_probe_cache.pop((old, _api_key_fingerprint(self._api_key)), None)
             if _fetch_hindsight_api_version(old, self._api_key):
                 return  # a real Hindsight API: these 404s mean something else
         except _VersionProbeUnreachable:
@@ -2617,56 +2653,62 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.info("Hindsight session_context skipped: the local daemon is not running yet")
             return ""
 
-        client = self._get_client()
         refs = list(self._session_context_refs)
 
-        async def _fetch_all() -> list[tuple[Any, Any, Exception | None]]:
-            async def _fetch_one(entry):
-                if entry.kind == "page":
-                    get_page = _pages_method(client, "aget_page", "aget_knowledge_page")
-                    doc = await get_page(bank_id=self._bank_id, page_id=entry.ref)
-                    return doc, getattr(doc, "body", None)
-                doc = await client.aget_mental_model(
-                    bank_id=self._bank_id, mental_model_id=entry.ref, detail="content"
-                )
-                return doc, getattr(doc, "content", None)
-
-            tasks = [asyncio.create_task(_fetch_one(entry)) for entry in refs]
-            _, pending = await asyncio.wait(tasks, timeout=_SESSION_CONTEXT_TIMEOUT)
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
-            results: list[tuple[Any, Any, Exception | None]] = []
-            for task in tasks:
-                if task in pending or task.cancelled():
-                    results.append((None, None, TimeoutError(f"timed out after {_SESSION_CONTEXT_TIMEOUT}s")))
-                else:
-                    exc = task.exception()
-                    if exc is not None:
-                        results.append((None, None, exc))
-                    else:
-                        doc, content = task.result()
-                        results.append((doc, content, None))
-            return results
-
         try:
+            client = self._get_client()
+
+            async def _fetch_all() -> list[_SessionContextFetchResult]:
+                async def _fetch_one(entry: SessionContextRef) -> _SessionContextFetchResult:
+                    if entry.kind == "page":
+                        get_page = _pages_method(client, "aget_page", "aget_knowledge_page")
+                        doc = await get_page(bank_id=self._bank_id, page_id=entry.ref)
+                        return _SessionContextFetchResult(doc=doc, content=getattr(doc, "body", None))
+                    doc = await client.aget_mental_model(
+                        bank_id=self._bank_id, mental_model_id=entry.ref, detail="content"
+                    )
+                    return _SessionContextFetchResult(doc=doc, content=getattr(doc, "content", None))
+
+                tasks = [asyncio.create_task(_fetch_one(entry)) for entry in refs]
+                _, pending = await asyncio.wait(tasks, timeout=_SESSION_CONTEXT_TIMEOUT)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+                results: list[_SessionContextFetchResult] = []
+                for task in tasks:
+                    if task in pending or task.cancelled():
+                        results.append(
+                            _SessionContextFetchResult(
+                                error=TimeoutError(f"timed out after {_SESSION_CONTEXT_TIMEOUT}s")
+                            )
+                        )
+                    else:
+                        exc = task.exception()
+                        if exc is not None:
+                            results.append(_SessionContextFetchResult(error=exc))
+                        else:
+                            results.append(task.result())
+                return results
+
             fetched = _run_sync(_fetch_all(), _SESSION_CONTEXT_TIMEOUT + 1.0)
         except Exception as exc:
             logger.warning("Hindsight session_context: could not load entries: %s", exc)
             return ""
 
         sections = []
-        for entry, (doc, content, exc) in zip(refs, fetched):
-            if exc is not None:
-                logger.warning("Hindsight session_context: could not read %s %s: %s", entry.kind, entry.ref, exc)
+        for entry, result in zip(refs, fetched):
+            if result.error is not None:
+                logger.warning(
+                    "Hindsight session_context: could not read %s %s: %s", entry.kind, entry.ref, result.error
+                )
                 continue
-            if not (content or "").strip():
+            if not (result.content or "").strip():
                 logger.warning("Hindsight session_context: %s %s has no content yet", entry.kind, entry.ref)
                 continue
-            name = getattr(doc, "name", None) or entry.ref
-            sections.append(f"## {name}\n{content.strip()}")
+            name = getattr(result.doc, "name", None) or entry.ref
+            sections.append(f"## {name}\n{result.content.strip()}")
         if not sections:
             return ""
         return "# Hindsight Session Context\nBackground from memory, read at session start.\n\n" + "\n\n".join(sections)
@@ -2890,6 +2932,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 session_id=self._session_id,
                 options=options,
                 timeout=min(float(self._timeout), _SESSION_TURN_APPEND_TIMEOUT_S),
+                loop_getter=_get_loop,
             )
         return self._session_link if self._session_link.supported else None
 
@@ -2927,18 +2970,23 @@ class HindsightMemoryProvider(MemoryProvider):
             return False
         deadline = time.monotonic() + _SESSION_TURN_TOTAL_TIMEOUT_S
         # Order after any queued mid-turn appends (bounded so a hung server cannot stall here).
-        link.flush(timeout=_SESSION_QUEUE_FLUSH_TIMEOUT_S, drop_pending_on_timeout=True)
+        flush_budget = min(_SESSION_QUEUE_FLUSH_TIMEOUT_S, max(0.0, deadline - time.monotonic()))
+        link.flush(timeout=flush_budget, drop_pending_on_timeout=True)
         if not link.supported:
             return False
         if not self._turn_started:  # an older Hermes, without on_turn_start
             self._session_turn += 1
         self._turn_started = False
+        # Snapshot in-flight live call tags before sent_calls: any call still running when flush
+        # timed out is emitted under matching t<turn>:call:<id> / t<turn>:result:<id> IDs so the
+        # server deduplicates instead of saving both a live copy and a positional copy.
+        live_calls = link.in_flight_tags()
         sent_calls = set(self._sent_calls)
         self._sent_calls = set()
         # Ids first, then the shared cleanup (as the per-turn retain does): a dropped row must not
         # shift the ids of the rows after it.
         turn = _clean_turn(
-            turn_messages(transcript, self._turn_label(), sent_calls),
+            turn_messages(transcript, self._turn_label(), sent_calls, live_calls=live_calls),
             bot_label,
             tool_outputs=self._retain_tool_outputs,
         )
@@ -2988,6 +3036,7 @@ class HindsightMemoryProvider(MemoryProvider):
             payload,
             timeout=_TOOL_RESULT_SEND_TIMEOUT_S,
             on_success=lambda: turn_sent_calls.add(tool_call_id),
+            tag=tool_call_id,
         )
         thoughts = link.pop_thoughts()
         return f"{result}\n\n{thoughts_block(thoughts)}" if thoughts else None
