@@ -2757,18 +2757,21 @@ async def _trigger_mental_model_refreshes(
     Returns:
         Number of mental models scheduled for refresh
     """
+    from ..memory_engine import _mental_model_based_on_select_expr, _mental_model_stale_scope_from_row
+
     pool = memory_engine._backend
 
     # Find mental models with refresh_after_consolidation=true that are actually stale.
     # The tag predicate on the SELECT is a cheap prefilter that skips models this
-    # consolidation cannot have affected; compute_mental_model_is_stale then verifies
-    # against the model's *resolved* scope that new memories really were ingested since
-    # its last refresh.
+    # consolidation cannot have affected; compute_mental_models_are_stale then verifies
+    # against each model's *resolved* scope that new memories really were ingested since
+    # its last refresh, in one batched call.
     async with acquire_with_retry(pool) as conn:
+        based_on_expr = _mental_model_based_on_select_expr(conn)
         if consolidated_tags:
             candidates = await conn.fetch(
                 f"""
-                SELECT id, name, tags, last_refreshed_at, last_memory_seen_at, trigger
+                SELECT id, name, tags, last_refreshed_at, last_memory_seen_at, trigger, {based_on_expr}
                 FROM {fq_table("mental_models")}
                 WHERE bank_id = $1
                   AND (trigger->>'refresh_after_consolidation')::boolean = true
@@ -2783,7 +2786,7 @@ async def _trigger_mental_model_refreshes(
         else:
             candidates = await conn.fetch(
                 f"""
-                SELECT id, name, tags, last_refreshed_at, last_memory_seen_at, trigger
+                SELECT id, name, tags, last_refreshed_at, last_memory_seen_at, trigger, {based_on_expr}
                 FROM {fq_table("mental_models")}
                 WHERE bank_id = $1
                   AND (trigger->>'refresh_after_consolidation')::boolean = true
@@ -2793,24 +2796,35 @@ async def _trigger_mental_model_refreshes(
             )
 
         rows = []
-        for candidate in candidates:
-            if await memory_engine.compute_mental_model_is_stale(conn, bank_id, candidate):
-                rows.append(candidate)
+        non_stale_candidates = []
+        if candidates:
+            scopes = {str(c["id"]): _mental_model_stale_scope_from_row(c, key=str(c["id"])) for c in candidates}
+            stale_by_id = await memory_engine.compute_mental_models_are_stale(conn, bank_id, scopes)
+            for candidate in candidates:
+                if stale_by_id.get(str(candidate["id"]), False):
+                    rows.append(candidate)
+                else:
+                    non_stale_candidates.append(candidate)
 
         # A delete that lands while consolidation is pending leaves its retraction check to
-        # this hook, whatever tags this run consolidated — so the pages the tag prefilter
-        # skipped are asked too, but only whether their grounding cites a memory that is
-        # gone (#6895). SQL only: no refresh, and so no LLM call, for a page that is intact.
-        checked = {c["id"] for c in candidates}
-        for page in await conn.fetch(
+        # this hook, whatever tags this run consolidated — so both non-stale scope candidates
+        # and the pages the tag prefilter skipped are checked in one batched liveness query
+        # (#6895). SQL only: no refresh, and so no LLM call, for a page that is intact.
+        candidate_ids = {str(c["id"]) for c in candidates}
+        all_auto_pages = await conn.fetch(
             f"""
-            SELECT id, name FROM {fq_table("mental_models")}
+            SELECT id, name, {based_on_expr} FROM {fq_table("mental_models")}
             WHERE bank_id = $1 AND (trigger->>'refresh_after_consolidation')::boolean = true
             """,
             bank_id,
-        ):
-            if page["id"] not in checked and await memory_engine._has_retracted_grounding(conn, bank_id, page["id"]):
-                rows.append(page)
+        )
+        skipped_pages = [page for page in all_auto_pages if str(page["id"]) not in candidate_ids]
+        retraction_check_rows = [*non_stale_candidates, *skipped_pages]
+        if retraction_check_rows:
+            retracted_ids = await memory_engine._models_with_retracted_grounding(conn, bank_id, retraction_check_rows)
+            for page in retraction_check_rows:
+                if str(page["id"]) in retracted_ids:
+                    rows.append(page)
 
     if not rows:
         return 0
