@@ -41,6 +41,9 @@ async def test_only_an_interactive_reflect_reads_linked_documents(engine, monkey
         await kwargs["recall_fn"]("q", 100, 100)
         return ReflectAgentResult(text="ok")
 
+    monkeypatch.setattr(
+        "hindsight_api.engine.retain.embedding_utils.generate_embeddings_batch", AsyncMock(return_value=[[0.1]])
+    )
     monkeypatch.setattr("hindsight_api.engine.memory_engine.tool_recall", fake_tool_recall)
     monkeypatch.setattr("hindsight_api.engine.memory_engine.run_reflect_agent", fake_run_reflect_agent)
     await engine.reflect_async(

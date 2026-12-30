@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ..decision_rerank_interface import EvidenceImage
 from ..prompt_utils import truncate_context_for_prompt
-from ..response_models import KnowledgeDocumentHit, MemoryFact
+from ..response_models import Budget, KnowledgeDocumentHit, MemoryFact
 from ..schema import fq_table
 from ..search.tags import TagGroup, TagsMatch, tag_filter_active, tags_satisfy_groups
 from ..source_scope import ids_passing, visible_document_ids
@@ -338,6 +338,8 @@ async def tool_search_observations(
     include_entities: bool = True,
     created_after: datetime | None = None,
     created_before: datetime | None = None,
+    budget: Budget | None = None,
+    _query_embedding: list[float] | None = None,
 ) -> dict[str, Any]:
     """
     Search consolidated observations using recall.
@@ -356,6 +358,8 @@ async def tool_search_observations(
         pending_consolidation: Number of memories waiting to be consolidated
         source_facts_max_tokens: Token budget for source facts (-1 = disabled, 0+ = enabled with limit)
         include_entities: Attach resolved entity names to each observation (see below)
+        budget: Optional retrieval budget level forwarded to recall_async
+        _query_embedding: Optional precomputed query embedding (input_type="query") shared across reflect tools
 
     Returns:
         Dict with matching observations including freshness info and source memories
@@ -390,6 +394,8 @@ async def tool_search_observations(
         include_entities=include_entities,
         created_after=created_after,
         created_before=created_before,
+        budget=budget,
+        _query_embedding=_query_embedding,
         _connection_budget=1,
         _quiet=True,
         **recall_kwargs,
@@ -432,6 +438,8 @@ async def tool_recall(
     created_before: datetime | None = None,
     include_documents: bool = False,
     kb_images: int = 0,
+    budget: Budget | None = None,
+    _query_embedding: list[float] | None = None,
 ) -> dict[str, Any]:
     """
     Search memories using TEMPR retrieval.
@@ -453,6 +461,8 @@ async def tool_recall(
         include_chunks: Whether to fetch raw chunk text alongside facts (default True).
         kb_images: The most knowledge-bank pictures (an image, a PDF page) to hand the model, under
             ``KB_IMAGES_KEY``; 0 hands none (the model cannot read images, or the bank said no).
+        budget: Optional retrieval budget level forwarded to recall_async
+        _query_embedding: Optional precomputed query embedding (input_type="query") shared across reflect tools
 
     Returns:
         Dict with list of matching memories including raw chunk text (when include_chunks)
@@ -472,6 +482,8 @@ async def tool_recall(
         tag_groups=tag_groups,
         created_after=created_after,
         created_before=created_before,
+        budget=budget,
+        _query_embedding=_query_embedding,
         # See tool_search_observations: resolved entity names on each result
         # are worth the one extra lookup query.
         include_entities=True,
