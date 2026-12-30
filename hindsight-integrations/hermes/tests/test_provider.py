@@ -1424,7 +1424,10 @@ def test_auto_recall_and_recall_tool_both_show_dates(provider):
 def test_strip_patterns_remove_boilerplate_before_the_input_cut(provider):
     instance, fake = provider({"recall_query_strip_patterns": "^NONCE: \\w+\n[invalid", "recall_max_input_chars": 20})
     instance._do_recall("NONCE: abc123 issued by orchestrator\nfix the lease renewal script please")
-    assert fake.recalls[-1]["query"] == "fix the lease renewa"
+    sent = fake.recalls[-1]["query"]
+    assert "NONCE" not in sent
+    assert len(sent) <= 20
+    assert sent.startswith("fix the") and sent.endswith("please")
 
 
 def test_strip_patterns_unset_or_matching_everything_keep_the_query(provider):
@@ -1647,3 +1650,103 @@ def test_a_checkpoint_keeps_a_row_that_is_not_a_message():
         "odd row",
         {"role": "user", "content": "hi"},
     ]
+
+
+def test_on_topic_followup_reuses_async_prefetch_cache_without_second_recall(provider):
+    """High lexical overlap between turns consumes the warmed async prefetch cache with zero extra recall."""
+    instance, fake = provider(
+        {"prefetch_waits_for_retain": False},
+        client=FakeClient(recall_texts=["Postgres connection pool timeout is set to 30s"]),
+    )
+    instance.queue_prefetch("Help me debug the PostgreSQL connection pool timeout in FastAPI")
+    instance._prefetch_thread.join(5)
+    assert len(fake.recalls) == 1
+
+    block = instance.prefetch("What PostgreSQL connection timeout value should we raise?")
+    assert "Postgres connection pool timeout is set to 30s" in block
+    assert len(fake.recalls) == 1  # warmed cache reused; no second recall round trip
+    instance.shutdown()
+
+
+def test_topic_shift_discards_stale_cache_and_runs_bounded_current_turn_recall(provider):
+    """Abrupt topic shift discards the stale prior-turn cache and recalls for the current prompt."""
+
+    class TopicClient(FakeClient):
+        async def arecall(self, **kwargs):
+            self.recalls.append(kwargs)
+            if "tokyo" in kwargs["query"].lower():
+                return FakeRecallResponse(["Flight JL005 to Tokyo departs Tuesday at 11:30"])
+            return FakeRecallResponse(["Postgres connection pool timeout is set to 30s"])
+
+    instance, fake = provider({"prefetch_waits_for_retain": False}, client=TopicClient())
+    instance.queue_prefetch("Help me debug the PostgreSQL connection pool timeout in FastAPI")
+    instance._prefetch_thread.join(5)
+    assert len(fake.recalls) == 1
+
+    block = instance.prefetch("What is my flight itinerary to Tokyo next week?")
+    assert "Flight JL005 to Tokyo departs Tuesday at 11:30" in block
+    assert "Postgres connection pool timeout" not in block
+    assert len(fake.recalls) == 2
+    assert fake.recalls[-1]["query"] == "What is my flight itinerary to Tokyo next week?"
+    instance.shutdown()
+
+
+def test_topic_shift_fallback_recall_is_bounded_by_prefetch_join_seconds(provider, monkeypatch):
+    """A slow backend during topic-shift fallback recall never stalls the turn past _PREFETCH_JOIN_SECONDS."""
+    monkeypatch.setattr(plugin, "_PREFETCH_JOIN_SECONDS", 0.05)
+    release = threading.Event()
+
+    class SlowOnShiftClient(FakeClient):
+        async def arecall(self, **kwargs):
+            self.recalls.append(kwargs)
+            if "tokyo" in kwargs["query"].lower():
+                while not release.is_set():
+                    await asyncio.sleep(0.01)
+                return FakeRecallResponse(["Flight JL005 to Tokyo"])
+            return FakeRecallResponse(["Postgres connection pool timeout"])
+
+    instance, _ = provider({"prefetch_waits_for_retain": False}, client=SlowOnShiftClient())
+    instance.queue_prefetch("Help me debug the PostgreSQL connection pool timeout in FastAPI")
+    instance._prefetch_thread.join(5)
+
+    started = time.monotonic()
+    block = instance.prefetch("What is my flight itinerary to Tokyo next week?")
+    elapsed = time.monotonic() - started
+    assert block == ""  # stale Postgres memory discarded; slow Tokyo recall bounded
+    assert elapsed < 1.5
+    release.set()
+    instance._prefetch_thread.join(5)
+    instance.shutdown()
+
+
+def test_long_prompt_head_tail_extraction_preserves_trailing_question(provider):
+    """Long prompts over recall_max_input_chars preserve both leading context and trailing user question."""
+    instance, fake = provider(
+        {"recall_sync": True, "recall_max_input_chars": 800},
+        client=FakeClient(recall_texts=["fact"]),
+    )
+    leading_log = "INFO worker startup: " + ("x" * 1500) + "\n"
+    trailing_question = "Why did the Redis cache fail to reconnect after deployment?"
+    prompt = leading_log + trailing_question
+
+    instance.prefetch(prompt)
+    sent_query = fake.recalls[-1]["query"]
+    assert len(sent_query) <= 800
+    assert sent_query.startswith("INFO worker startup:")
+    assert trailing_question in sent_query
+    instance.shutdown()
+
+
+def test_prefetch_topic_shift_threshold_zero_disables_invalidation(provider):
+    """Setting prefetch_topic_shift_threshold=0.0 disables topic-shift invalidation."""
+    instance, fake = provider(
+        {"prefetch_waits_for_retain": False, "prefetch_topic_shift_threshold": 0.0},
+        client=FakeClient(recall_texts=["Postgres connection pool timeout"]),
+    )
+    instance.queue_prefetch("Help me debug the PostgreSQL connection pool timeout")
+    instance._prefetch_thread.join(5)
+
+    block = instance.prefetch("What is my flight itinerary to Tokyo next week?")
+    assert "Postgres connection pool timeout" in block
+    assert len(fake.recalls) == 1
+    instance.shutdown()

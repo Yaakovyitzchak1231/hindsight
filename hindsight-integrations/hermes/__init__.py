@@ -322,6 +322,153 @@ def _clean_turn(turn: List[Dict[str, Any]], bot_label: str | None, *, tool_outpu
 # How long a turn waits for the background recall before it goes ahead without memory.
 # Also the whole budget of a session's first recall, which starts on that turn.
 _PREFETCH_JOIN_SECONDS = 3.0
+_DEFAULT_PREFETCH_TOPIC_SHIFT_THRESHOLD = 0.15
+
+_QUERY_TOKEN_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
+_TOPIC_STOPWORDS = frozenset(
+    {
+        "about",
+        "after",
+        "again",
+        "also",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "before",
+        "being",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "done",
+        "for",
+        "from",
+        "get",
+        "got",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "here",
+        "hers",
+        "him",
+        "his",
+        "how",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "just",
+        "let",
+        "like",
+        "me",
+        "more",
+        "my",
+        "no",
+        "not",
+        "now",
+        "of",
+        "ok",
+        "okay",
+        "on",
+        "one",
+        "only",
+        "or",
+        "other",
+        "our",
+        "out",
+        "please",
+        "really",
+        "say",
+        "see",
+        "she",
+        "should",
+        "so",
+        "some",
+        "still",
+        "sure",
+        "tell",
+        "than",
+        "thank",
+        "thanks",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "to",
+        "too",
+        "up",
+        "us",
+        "very",
+        "was",
+        "we",
+        "well",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "yeah",
+        "yes",
+        "you",
+        "your",
+    }
+)
+
+
+def _normalize_query_signature(query: str) -> frozenset[str]:
+    """Extract normalized non-stopword lexical tokens for lightweight topic-shift detection."""
+    if not query:
+        return frozenset()
+    return frozenset(tok for tok in _QUERY_TOKEN_RE.findall(query.lower()) if tok not in _TOPIC_STOPWORDS)
+
+
+def _query_similarity(sig_a: frozenset[str], sig_b: frozenset[str]) -> float:
+    """Overlap coefficient between two normalized query signatures in [0.0, 1.0]."""
+    if not sig_a or not sig_b:
+        return 0.0
+    return len(sig_a & sig_b) / min(len(sig_a), len(sig_b))
+
+
+def _truncate_query(query: str, max_chars: int) -> str:
+    """Head-tail extraction preserving both leading context and trailing user text."""
+    if max_chars <= 0 or len(query) <= max_chars:
+        return query
+    sep = "\n...\n"
+    if max_chars <= len(sep) + 2:
+        return query[:max_chars]
+    budget = max_chars - len(sep)
+    head_chars = budget // 2
+    tail_chars = budget - head_chars
+    head = query[:head_chars].rstrip()
+    tail = query[-tail_chars:].lstrip()
+    if not head:
+        return query[-max_chars:]
+    if not tail:
+        return query[:max_chars]
+    return f"{head}{sep}{tail}"
+
 
 # Injected instead of nothing when recall raises, so the agent can tell "memory is down" from
 # "nothing found" (#6482). Fixed text, never the exception: errors can carry hosts and URLs. It is
@@ -1085,8 +1232,9 @@ class HindsightMemoryProvider(MemoryProvider):
         self._append_unsupported = False
         self._apply_retain_policy({})
 
-        # Recall: pending prefetch block + count, and the indicator state (recall_status()).
+        # Recall: pending prefetch block + count + query signature, and the indicator state (recall_status()).
         self._prefetch_result, self._prefetch_count = "", 0
+        self._prefetch_query_signature: frozenset[str] = frozenset()
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread = None
         # Whether a background recall was queued in this session. Until one is, prefetch() queues
@@ -1345,6 +1493,11 @@ class HindsightMemoryProvider(MemoryProvider):
                 "key": "recall_sync",
                 "description": "Recall synchronously against the current message before each turn (higher relevance, adds recall latency to the turn). Default off: recall runs in the background and is injected on the next turn; the first message of a session starts its own recall and waits up to 3s for it.",
                 "default": False,
+            },
+            {
+                "key": "prefetch_topic_shift_threshold",
+                "description": "Minimum lexical overlap [0.0-1.0] between a turn and the cached async prefetch query before discarding the stale cache and running a bounded current-turn recall (0.0 disables topic-shift invalidation)",
+                "default": _DEFAULT_PREFETCH_TOPIC_SHIFT_THRESHOLD,
             },
             {
                 "key": "sessions_api",
@@ -2041,6 +2194,8 @@ class HindsightMemoryProvider(MemoryProvider):
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = str(session_id or "").strip()
         self._prefetch_queued = False  # a new session: its first turn queues its own recall
+        with self._prefetch_lock:
+            self._prefetch_query_signature = frozenset()
         self._parent_session_id = str(kwargs.get("parent_session_id", "") or "").strip()
         # "primary" | "subagent" | "cron" | "flush" from Hermes, plus our own "kanban" below;
         # read by _apply_retain_policy (#4945).
@@ -2411,6 +2566,10 @@ class HindsightMemoryProvider(MemoryProvider):
         cron_skip = getattr(self, "_agent_context", "primary") == "cron" and not cfg.get("recall_cron", False)
         self._auto_recall = cfg.get("auto_recall", True) and not cron_skip
         self._recall_sync = bool(cfg.get("recall_sync", False))
+        raw_shift_threshold = _parse_float_setting(
+            cfg.get("prefetch_topic_shift_threshold"), _DEFAULT_PREFETCH_TOPIC_SHIFT_THRESHOLD
+        )
+        self._prefetch_topic_shift_threshold = max(0.0, min(1.0, raw_shift_threshold))
         self._recall_max_tokens = _parse_int_setting(cfg.get("recall_max_tokens"), 4096)
         self._recall_split_tokens = cfg.get("recall_max_tokens_mode") == "split"
         self._recall_max_input_chars = _parse_int_setting(cfg.get("recall_max_input_chars"), 800)
@@ -2690,7 +2849,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # recall_max_input_chars window and recall finds nothing (#5639).
         query = _strip_query_lines(query, self._recall_query_strip_patterns)
         if self._recall_max_input_chars:
-            query = query[: self._recall_max_input_chars]
+            query = _truncate_query(query, self._recall_max_input_chars)
         try:
             if self._prefetch_method == "reflect":
                 logger.debug("Recall: calling reflect (bank=%s, query_len=%d)", self._bank_id, len(query))
@@ -2730,6 +2889,18 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Prefetch: waiting for background thread to complete")
         self._prefetch_thread.join(timeout=timeout)
 
+    def _is_topic_shift(self, cached_sig: frozenset[str], incoming_sig: frozenset[str]) -> bool:
+        """Whether the incoming turn diverges enough from the cached prefetch query to invalidate it.
+
+        Short acknowledgements or content-free follow-ups (< 2 content tokens, e.g. 'thanks',
+        'ok, and?') stay on-topic and reuse the warmed cache.
+        """
+        if self._prefetch_topic_shift_threshold <= 0.0:
+            return False
+        if len(cached_sig) < 2 or len(incoming_sig) < 2:
+            return False
+        return _query_similarity(cached_sig, incoming_sig) < self._prefetch_topic_shift_threshold
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         thoughts = self._session_thoughts()
         # Opt-in: recall synchronously against the *current* message so the
@@ -2750,7 +2921,23 @@ class HindsightMemoryProvider(MemoryProvider):
         self._join_prefetch(_PREFETCH_JOIN_SECONDS, log=True)
         with self._prefetch_lock:
             result, count = self._prefetch_result, self._prefetch_count
+            cached_sig = self._prefetch_query_signature
             self._prefetch_result, self._prefetch_count = "", 0
+            self._prefetch_query_signature = frozenset()
+        if not self._recall_disabled() and result != _RECALL_FAILED_NOTE and cached_sig:
+            incoming_sig = _normalize_query_signature(_strip_query_lines(query, self._recall_query_strip_patterns))
+            if self._is_topic_shift(cached_sig, incoming_sig):
+                logger.debug(
+                    "Prefetch: topic shift detected (similarity=%.2f < %.2f); running bounded current-turn recall",
+                    _query_similarity(cached_sig, incoming_sig),
+                    self._prefetch_topic_shift_threshold,
+                )
+                self.queue_prefetch(query, session_id=session_id, wait_for_retain=False)
+                self._join_prefetch(_PREFETCH_JOIN_SECONDS, log=True)
+                with self._prefetch_lock:
+                    result, count = self._prefetch_result, self._prefetch_count
+                    self._prefetch_result, self._prefetch_count = "", 0
+                    self._prefetch_query_signature = frozenset()
         return "\n\n".join(b for b in (thoughts, self._finish_prefetch(result, count)) if b)
 
     # -- live session --------------------------------------------------------------
@@ -2890,7 +3077,7 @@ class HindsightMemoryProvider(MemoryProvider):
             return None
         return RecallStatus(provider_label="Hindsight", count=self._last_recall_count, glyph=_HINDSIGHT_GLYPH)
 
-    def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
+    def queue_prefetch(self, query: str, *, session_id: str = "", wait_for_retain: bool = True) -> None:
         # Sync mode recalls live each turn — nothing to prime in the background.
         if self._recall_sync or self._recall_disabled():
             return
@@ -2898,6 +3085,7 @@ class HindsightMemoryProvider(MemoryProvider):
         if session_id and session_id != self._session_id:
             return
 
+        signature = _normalize_query_signature(_strip_query_lines(query, self._recall_query_strip_patterns))
         with self._prefetch_lock:
             self._prefetch_generation += 1
             generation = self._prefetch_generation
@@ -2906,12 +3094,13 @@ class HindsightMemoryProvider(MemoryProvider):
         def _run():
             # Wait (bounded, off the reply path) for the just-completed turn's
             # retain to be recall-visible so the warmed context includes it.
-            if self._prefetch_waits_for_retain:
+            if wait_for_retain and self._prefetch_waits_for_retain:
                 self._wait_for_retains_drained(self._prefetch_retain_drain_timeout)
             text, count = self._do_recall(query)
-            if text:
-                with self._prefetch_lock:
-                    if generation == self._prefetch_generation:
+            with self._prefetch_lock:
+                if generation == self._prefetch_generation:
+                    self._prefetch_query_signature = signature
+                    if text:
                         self._prefetch_result, self._prefetch_count = text, count
 
         self._prefetch_thread = spawn_context_thread(_run, name="hindsight-prefetch")
@@ -3490,7 +3679,8 @@ class HindsightMemoryProvider(MemoryProvider):
         self._join_prefetch(_PREFETCH_JOIN_SECONDS)
         with self._prefetch_lock:
             self._prefetch_generation += 1  # a worker still running past the join must not land here
-            self._prefetch_result = ""
+            self._prefetch_result, self._prefetch_count = "", 0
+            self._prefetch_query_signature = frozenset()
         self._prefetch_queued = False  # the new session's first turn queues its own recall
 
         # 3. Rotate to the new session.
