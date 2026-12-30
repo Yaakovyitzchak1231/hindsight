@@ -152,11 +152,14 @@ class PostgresMemories(MemoriesExtension):
     ) -> "dict[str, RecallArms]":
         """Run every recall arm for Postgres by orchestrating the split per-arm SQL internally.
 
-        The per-arm split is Postgres's own business, kept off the interface: this reproduces the
-        exact orchestration recall used before it was unified — one dense+BM25 UNION query and the
-        temporal query share a single connection, then the graph retriever runs per fact_type on the
-        pool in parallel, seeded by the same dense results. Result is byte-identical to running the
-        arms separately; fusion/rerank still happen downstream.
+        The per-arm split is Postgres's own business, kept off the interface: dense+BM25 runs on
+        one connection, releases it, and fans out the graph retriever per fact_type in parallel
+        (seeded by the dense results). When a temporal window is present, ``temporal_search`` runs
+        concurrently with the dense+BM25 and graph pipeline on its own connection. Each coroutine
+        holds at most one connection at a time so ``BudgetedPool`` never deadlocks even with
+        ``max_connections=1``, and peak concurrency stays within the default 4-connection budget
+        (1 temporal + up to 3 graph). Result is byte-identical to running the arms sequentially;
+        fusion/rerank still happen downstream.
         """
         import asyncio
 
@@ -179,74 +182,86 @@ class PostgresMemories(MemoriesExtension):
             # Resolving the retriever can lazily construct one, so only do it when the arm is on.
             retriever = get_default_graph_retriever()
 
-        # Semantic + BM25 (+ temporal) share ONE connection, exactly as before: the dense/keyword
-        # UNION runs first, then the temporal query on the same connection, which is then released
-        # before the graph arm opens its own connections.
-        async with acquire_with_retry(pool) as db_conn:
-            semantic_bm25 = await self.search(
-                conn=db_conn,
-                bank_id=bank_id,
-                fact_types=fact_types,
-                query_embedding=query_embedding,
-                query_text=query_text,
-                limit=limit,
-                tags=tags,
-                tags_match=tags_match,
-                tag_groups=tag_groups,
-                created_after=created_after,
-                created_before=created_before,
-                min_semantic=min_semantic,
-                min_keyword=min_keyword,
-                graph_seed_min_similarity=graph_seed_min_similarity,
-                enable_text_search=enable_text_search,
-            )
-
-            temporal_by_ft: dict[str, list] = {}
-            if temporal_window is not None:
-                start_date, end_date = temporal_window
-                temporal_by_ft = await self.temporal_search(
+        async def _run_search_and_graph() -> tuple[dict[str, SemanticBm25Result], dict[str, list]]:
+            # Release the dense+BM25 connection immediately before launching per-fact-type graph
+            # retrieval so this coroutine never holds a connection while awaiting nested acquires.
+            async with acquire_with_retry(pool) as db_conn:
+                semantic_bm25_res = await self.search(
                     conn=db_conn,
                     bank_id=bank_id,
                     fact_types=fact_types,
                     query_embedding=query_embedding,
-                    start_date=start_date,
-                    end_date=end_date,
-                    limit=limit,
-                    semantic_threshold=temporal_semantic_threshold,
-                    tags=tags,
-                    tags_match=tags_match,
-                    tag_groups=tag_groups,
-                    created_after=created_after,
-                    created_before=created_before,
-                )
-
-        # Graph per fact_type in parallel, on the pool, after the dense connection is released —
-        # seeded by the dense results (preselected_semantic_seeds), matching the prior path.
-        graph_by_ft: dict[str, list] = {ft: [] for ft in fact_types}
-        if enable_graph:
-            assert retriever is not None  # only resolved when the arm is on
-
-            async def _run_graph(ft: str) -> list:
-                retrieved = await retriever.retrieve(
-                    pool=pool,
-                    query_embedding_str=query_embedding,
-                    bank_id=bank_id,
-                    fact_type=ft,
-                    budget=limit,
                     query_text=query_text,
+                    limit=limit,
                     tags=tags,
                     tags_match=tags_match,
                     tag_groups=tag_groups,
                     created_after=created_after,
                     created_before=created_before,
-                    preselected_semantic_seeds=semantic_bm25[ft].graph_seeds,
+                    min_semantic=min_semantic,
+                    min_keyword=min_keyword,
+                    graph_seed_min_similarity=graph_seed_min_similarity,
+                    enable_text_search=enable_text_search,
                 )
-                # Timings are diagnostics for the perf harness; this path drops them.
-                return retrieved.results
 
-            # gather preserves input order, so zip back onto fact_types positionally.
-            graph_lists = await asyncio.gather(*[_run_graph(ft) for ft in fact_types])
-            graph_by_ft = dict(zip(fact_types, graph_lists))
+            # Graph per fact_type in parallel, on the pool, after the dense connection is released —
+            # seeded by the dense results (preselected_semantic_seeds), matching the prior path.
+            graph_res: dict[str, list] = {ft: [] for ft in fact_types}
+            if enable_graph:
+                assert retriever is not None  # only resolved when the arm is on
+
+                async def _run_graph(ft: str) -> list:
+                    retrieved = await retriever.retrieve(
+                        pool=pool,
+                        query_embedding_str=query_embedding,
+                        bank_id=bank_id,
+                        fact_type=ft,
+                        budget=limit,
+                        query_text=query_text,
+                        tags=tags,
+                        tags_match=tags_match,
+                        tag_groups=tag_groups,
+                        created_after=created_after,
+                        created_before=created_before,
+                        preselected_semantic_seeds=semantic_bm25_res[ft].graph_seeds,
+                    )
+                    # Timings are diagnostics for the perf harness; this path drops them.
+                    return retrieved.results
+
+                # gather preserves input order, so zip back onto fact_types positionally.
+                graph_lists = await asyncio.gather(*[_run_graph(ft) for ft in fact_types])
+                graph_res = dict(zip(fact_types, graph_lists))
+
+            return semantic_bm25_res, graph_res
+
+        if temporal_window is not None:
+            start_date, end_date = temporal_window
+
+            async def _run_temporal() -> dict[str, list]:
+                async with acquire_with_retry(pool) as temporal_conn:
+                    return await self.temporal_search(
+                        conn=temporal_conn,
+                        bank_id=bank_id,
+                        fact_types=fact_types,
+                        query_embedding=query_embedding,
+                        start_date=start_date,
+                        end_date=end_date,
+                        limit=limit,
+                        semantic_threshold=temporal_semantic_threshold,
+                        tags=tags,
+                        tags_match=tags_match,
+                        tag_groups=tag_groups,
+                        created_after=created_after,
+                        created_before=created_before,
+                    )
+
+            (semantic_bm25, graph_by_ft), temporal_by_ft = await asyncio.gather(
+                _run_search_and_graph(),
+                _run_temporal(),
+            )
+        else:
+            semantic_bm25, graph_by_ft = await _run_search_and_graph()
+            temporal_by_ft = {}
 
         return {
             ft: RecallArms(
