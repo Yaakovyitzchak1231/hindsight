@@ -172,3 +172,11 @@ class TestSerializedPayloadAccounting:
         assert (
             serialize_fact_for_budget("hello world", context=None, metadata={}, tags=[], entities=[]) == "hello world"
         )
+        assert serialize_fact_for_budget("hello world", metadata="{}") == "hello world"
+
+    def test_json_string_metadata_from_db_row_is_decoded_and_counted(self):
+        """JSONB metadata strings returned by asyncpg are decoded cleanly without raising."""
+        from_str = serialize_fact_for_budget("hello", metadata='{"source": "slack"}')
+        from_dict = serialize_fact_for_budget("hello", metadata={"source": "slack"})
+        assert from_str == from_dict
+        assert '"source": "slack"' in from_str

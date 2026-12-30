@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 
+from datetime import datetime, timezone
+
 import numpy as np
 import pytest
 
 from hindsight_api.engine.cross_encoder import CrossEncoderModel
+from hindsight_api.engine.search.decision_reranker import PROVIDER_NAME as DECISION_MODEL_RERANKER
 from hindsight_api.engine.search.reranking import CrossEncoderReranker
 from hindsight_api.engine.search.types import MergedCandidate, RetrievalResult
 
@@ -30,9 +33,24 @@ class _FixedScoreCrossEncoder(CrossEncoderModel):
         return list(self._scores)
 
 
-def _cand(unit_id: str, text: str, fact_type: str = "world") -> MergedCandidate:
+def _cand(
+    unit_id: str,
+    text: str,
+    fact_type: str = "world",
+    *,
+    context: str | None = None,
+    occurred_start: datetime | None = None,
+    occurred_end: datetime | None = None,
+) -> MergedCandidate:
     return MergedCandidate(
-        retrieval=RetrievalResult(id=unit_id, text=text, fact_type=fact_type),
+        retrieval=RetrievalResult(
+            id=unit_id,
+            text=text,
+            fact_type=fact_type,
+            context=context,
+            occurred_start=occurred_start,
+            occurred_end=occurred_end,
+        ),
         rrf_score=0.0,
         source_ranks={},
     )
@@ -52,7 +70,7 @@ async def test_embedding_cosine_dedup_drops_lower_ranked_near_duplicate():
     async def _vectors() -> dict[str, np.ndarray]:
         return {
             "c1": np.array([0.99, 0.14]),
-            "c2": np.array([1.0, 0.0]),  # cosine(c1, c2) ≈ 0.99 >= 0.92
+            "c2": np.array([1.0, 0.0]),  # cosine(c1, c2) ≈ 0.99 >= 0.97
             "c3": np.array([0.0, 1.0]),  # orthogonal
         }
 
@@ -82,15 +100,126 @@ async def test_dedup_only_compares_within_matching_fact_type():
 async def test_lexical_jaccard_fallback_when_embeddings_unavailable():
     """When embeddings are None or missing, dedup falls back to standard-library Jaccard token overlap."""
     candidates = [
-        _cand("a", "Marta likes sencha green tea!"),
-        _cand("b", "marta likes sencha green tea"),  # Jaccard = 1.0 -> drop
-        _cand("c", "Marta really likes sencha green tea"),  # Jaccard = 5/6 ≈ 0.833 >= 0.8 -> drop
-        _cand("d", "Marta likes espresso coffee"),  # Jaccard = 2/6 ≈ 0.333 < 0.8 -> keep
+        _cand("a", "Marta likes sencha green tea in the afternoon!"),
+        _cand("b", "marta likes sencha green tea in the afternoon"),  # Jaccard = 1.0 -> drop
+        _cand("c", "Marta really likes sencha green tea in the afternoon"),  # Jaccard = 8/9 ≈ 0.889 >= 0.85 -> drop
+        _cand("d", "Marta likes espresso coffee in the morning"),  # Jaccard < 0.85 -> keep
     ]
     reranker = CrossEncoderReranker(cross_encoder=_FixedScoreCrossEncoder([0.9, 0.8, 0.7, 0.6]))
 
     res = await reranker.rerank("tea", candidates, dedup=True, embeddings=None)
     assert [r.id for r in res.results] == ["a", "d"]
+
+
+@pytest.mark.asyncio
+async def test_dedup_preserves_opposing_polarity_with_and_without_embeddings():
+    """Opposing claims (likes vs does not / doesn't like) are never collapsed, while true repeats still are."""
+    candidates = [
+        _cand("pos", "Marta likes sencha green tea"),
+        _cand("pos_dup", "marta likes sencha green tea!"),
+        _cand("neg", "Marta does not like sencha green tea"),
+        _cand("neg_contraction", "Marta doesn't like sencha green tea"),
+    ]
+    reranker = CrossEncoderReranker(cross_encoder=_FixedScoreCrossEncoder([0.95, 0.9, 0.85, 0.8]))
+
+    # Without embeddings (lexical fallback): pos_dup dropped, opposing polarity preserved.
+    lexical_res = await reranker.rerank("tea", candidates, dedup=True, embeddings=None)
+    assert [r.id for r in lexical_res.results] == ["pos", "neg", "neg_contraction"]
+
+    # Even with identical embeddings, polarity mismatch keeps opposing claims distinct.
+    async def _identical_vectors() -> dict[str, np.ndarray]:
+        v = np.array([1.0, 0.0])
+        return {"pos": v, "pos_dup": v, "neg": v, "neg_contraction": v}
+
+    embed_res = await reranker.rerank(
+        "tea", candidates, dedup=True, embeddings=asyncio.create_task(_identical_vectors())
+    )
+    # pos_dup collapses into pos; neg_contraction collapses into neg (both negative); pos and neg both survive.
+    assert [r.id for r in embed_res.results] == ["pos", "neg"]
+
+
+@pytest.mark.asyncio
+async def test_dedup_preserves_same_text_on_different_dates_and_collapses_same_date():
+    """Identical facts on different occasions (occurred_start / occurred_end) survive; same-date repeats drop."""
+    mar_3 = datetime(2025, 3, 3, 10, 0, tzinfo=timezone.utc)
+    mar_10 = datetime(2025, 3, 10, 10, 0, tzinfo=timezone.utc)
+    mar_15 = datetime(2025, 3, 15, 10, 0, tzinfo=timezone.utc)
+    candidates = [
+        _cand("d1", "Alice went climbing at the north gym", occurred_start=mar_3, occurred_end=mar_3),
+        _cand("d1_dup", "Alice went climbing at the north gym", occurred_start=mar_3, occurred_end=mar_3),
+        _cand("d2", "Alice went climbing at the north gym", occurred_start=mar_10, occurred_end=mar_10),
+        _cand("d3_range", "Alice went climbing at the north gym", occurred_start=mar_10, occurred_end=mar_15),
+    ]
+    reranker = CrossEncoderReranker(cross_encoder=_FixedScoreCrossEncoder([0.9, 0.85, 0.8, 0.75]))
+
+    async def _identical_vectors() -> dict[str, np.ndarray]:
+        v = np.array([1.0, 0.0])
+        return {c.retrieval.id: v for c in candidates}
+
+    res = await reranker.rerank(
+        "climbing", candidates, dedup=True, embeddings=asyncio.create_task(_identical_vectors())
+    )
+    assert [r.id for r in res.results] == ["d1", "d2", "d3_range"]
+
+
+@pytest.mark.asyncio
+async def test_dedup_preserves_same_text_in_different_contexts():
+    """Identical facts with different non-empty contexts survive; matching-context repeats drop."""
+    candidates = [
+        _cand("ctx_ide", "Marta prefers dark mode", context="IDE settings"),
+        _cand("ctx_ide_dup", "Marta prefers dark mode", context="ide settings"),
+        _cand("ctx_phone", "Marta prefers dark mode", context="phone settings"),
+    ]
+    reranker = CrossEncoderReranker(cross_encoder=_FixedScoreCrossEncoder([0.9, 0.8, 0.7]))
+
+    res = await reranker.rerank("dark mode", candidates, dedup=True, embeddings=None)
+    assert [r.id for r in res.results] == ["ctx_ide", "ctx_phone"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_reranker_receives_and_uses_prefetched_embeddings():
+    """When the primary decision reranker fails, the prefetched embeddings task stays alive for the fallback."""
+
+    class _FailingDecisionModel(CrossEncoderModel):
+        outputs_probabilities: bool = True
+
+        @property
+        def provider_name(self) -> str:
+            return DECISION_MODEL_RERANKER
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            raise RuntimeError("decision model unavailable")
+
+    candidates = [
+        # Paraphrased repeat with low lexical overlap — only embedding cosine dedup catches it.
+        _cand("p1", "Alice leads the billing platform"),
+        _cand("p2", "Payments infrastructure is run by Alice"),
+        _cand("other", "Bob maintains the search cluster"),
+    ]
+    fallback = CrossEncoderReranker(cross_encoder=_FixedScoreCrossEncoder([0.9, 0.8, 0.5], provider="cohere"))
+    primary = CrossEncoderReranker(cross_encoder=_FailingDecisionModel(), fallback=fallback)
+
+    awaited = False
+
+    async def _vectors() -> dict[str, np.ndarray]:
+        nonlocal awaited
+        await asyncio.sleep(0)
+        awaited = True
+        return {
+            "p1": np.array([1.0, 0.0]),
+            "p2": np.array([0.995, 0.099]),  # cosine ≈ 0.995 >= 0.97
+            "other": np.array([0.0, 1.0]),
+        }
+
+    task = asyncio.create_task(_vectors())
+    res = await primary.rerank("billing", candidates, dedup=True, embeddings=task)
+    assert awaited is True
+    assert not task.cancelled()
+    assert res.provider_name == "cohere"
+    assert [r.id for r in res.results] == ["p1", "other"]
 
 
 @pytest.mark.asyncio

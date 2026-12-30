@@ -462,3 +462,51 @@ async def test_concurrent_multi_cross_encoder_propagates_per_request_outputs_pro
     assert primary_res.results[0].cross_encoder_score_normalized == pytest.approx(1.0 / (1.0 + math.exp(-0.5)))
     assert fallback_res.provider_name == "cohere"
     assert fallback_res.results[0].cross_encoder_score_normalized == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_multi_cross_encoder_timeout_uses_timed_out_members_score_format():
+    """If a probability primary fails and a raw-logit fallback times out with partial scores,
+    the partial logits must be sigmoid-normalized rather than inheriting the primary's format."""
+    import math
+
+    from hindsight_api.engine.cross_encoder import CrossEncoderModel, MultiCrossEncoder
+
+    class _FailingProbPrimary(CrossEncoderModel):
+        outputs_probabilities = True
+
+        @property
+        def provider_name(self) -> str:
+            return "cohere"
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            raise RuntimeError("primary outage")
+
+    class _TimingOutLogitFallback(CrossEncoderModel):
+        outputs_probabilities = False
+
+        @property
+        def provider_name(self) -> str:
+            return "local"
+
+        async def initialize(self) -> None:
+            pass
+
+        async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            raise RerankTimeoutError([-2.0, 3.0, None], timeout=1.0, model_name="local-bge")
+
+    chain = MultiCrossEncoder([_FailingProbPrimary(), _TimingOutLogitFallback()])
+    reranker = CrossEncoderReranker(cross_encoder=chain)
+    reranker._initialized = True
+
+    res = await reranker.rerank("q", _make_candidates(3))
+    assert res.provider_name == "local"
+    # Partial logits must be sigmoid-normalized into (0, 1), never left as -2.0 / 3.0.
+    assert [r.cross_encoder_score_normalized for r in res.results] == pytest.approx(
+        [1.0 / (1.0 + math.exp(-3.0)), 1.0 / (1.0 + math.exp(2.0)), 0.0],
+        rel=1e-6,
+    )
+    assert all(0.0 <= r.cross_encoder_score_normalized <= 1.0 for r in res.results)

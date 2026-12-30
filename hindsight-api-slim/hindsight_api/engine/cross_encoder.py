@@ -117,10 +117,20 @@ class RerankTimeoutError(Exception):
     so a mis-sized local model degrades the ordering instead of never returning.
     """
 
-    def __init__(self, scores: list[float | None], timeout: float, model_name: str):
+    def __init__(
+        self,
+        scores: list[float | None],
+        timeout: float,
+        model_name: str,
+        *,
+        outputs_probabilities: bool | None = None,
+        provider_name: str | None = None,
+    ):
         self.scores = scores
         self.timeout = timeout
         self.model_name = model_name
+        self.outputs_probabilities = outputs_probabilities
+        self.provider_name = provider_name
         scored = sum(1 for score in scores if score is not None)
         super().__init__(
             f"Reranker {model_name!r} exhausted its {timeout:g}s budget after scoring {scored}/{len(scores)} candidates"
@@ -494,7 +504,13 @@ class LocalSTCrossEncoder(CrossEncoderModel):
                 if cancelled is not None and cancelled.is_set():
                     raise asyncio.CancelledError()
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise RerankTimeoutError(scores, self.timeout, self.model_name)
+                    raise RerankTimeoutError(
+                        scores,
+                        self.timeout,
+                        self.model_name,
+                        outputs_probabilities=self.outputs_probabilities,
+                        provider_name=self.provider_name,
+                    )
                 batch = order[start : start + self.batch_size]
                 batch_pairs = [pairs[i] for i in batch]
                 batch_scores = self._model.predict(batch_pairs, batch_size=self.batch_size, show_progress_bar=False)
@@ -1601,7 +1617,13 @@ class OnnxCrossEncoder(CrossEncoderModel):
             if cancelled is not None and cancelled.is_set():
                 raise asyncio.CancelledError()
             if deadline is not None and time.monotonic() >= deadline:
-                raise RerankTimeoutError(scores, self.timeout, self.model_path or self.model_id)
+                raise RerankTimeoutError(
+                    scores,
+                    self.timeout,
+                    self.model_path or self.model_id,
+                    outputs_probabilities=self.outputs_probabilities,
+                    provider_name=self.provider_name,
+                )
             window = order[start : start + self.batch_size]
             batch = self._score_batch([pairs[i] for i in window])
             for index, score in zip(window, batch, strict=True):
@@ -2404,6 +2426,13 @@ class MultiCrossEncoder(CrossEncoderModel):
                 if len(scores) != len(pairs):
                     raise RuntimeError(f"returned {len(scores)} scores for {len(pairs)} pairs")
             except Exception as e:  # noqa: BLE001 - re-raised below if no member answers
+                if isinstance(e, RerankTimeoutError):
+                    # Preserve the timed-out member's score semantics and provider name so
+                    # callers handling partial timeout scores do not fall back to _active.
+                    if e.outputs_probabilities is None:
+                        e.outputs_probabilities = bool(getattr(member, "outputs_probabilities", True))
+                    if e.provider_name is None:
+                        e.provider_name = member.provider_name
                 last_exc = e
                 self._benched_until[index] = time.monotonic() + self.MEMBER_COOLDOWN_SECONDS
                 remaining = len(order) - position - 1
@@ -2431,6 +2460,11 @@ class MultiCrossEncoder(CrossEncoderModel):
             return scores
         # All members failed; surface the last error (loop ran at least once).
         assert last_exc is not None
+        if isinstance(last_exc, RerankTimeoutError):
+            if last_exc.provider_name is not None:
+                _served_provider.set(last_exc.provider_name)
+            if last_exc.outputs_probabilities is not None:
+                _served_outputs_probabilities.set(last_exc.outputs_probabilities)
         raise last_exc
 
 

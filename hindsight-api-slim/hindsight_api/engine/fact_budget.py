@@ -22,12 +22,37 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import BaseModel
+
+
+class _FactBudgetPayload(BaseModel):
+    """Typed serialization payload for fact token budgeting."""
+
+    text: str
+    context: str | None = None
+    metadata: dict[str, Any] | None = None
+    tags: list[str] | None = None
+    entities: list[str] | None = None
+
+
+def _normalize_metadata(metadata: Mapping[str, Any] | str | None) -> dict[str, Any] | None:
+    """Normalize metadata to a non-empty dict, decoding JSONB strings from asyncpg."""
+    if not metadata:
+        return None
+    if isinstance(metadata, str):
+        try:
+            parsed = json.loads(metadata)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) and parsed else None
+    return dict(metadata) if metadata else None
+
 
 def serialize_fact_for_budget(
     text: str,
     *,
     context: str | None = None,
-    metadata: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | str | None = None,
     tags: Sequence[str] | None = None,
     entities: Sequence[str] | None = None,
 ) -> str:
@@ -39,19 +64,20 @@ def serialize_fact_for_budget(
     JSON representation containing ``text`` and all populated fields so token
     counting reflects the full serialized payload returned to the caller.
     """
-    payload: dict[str, Any] = {}
-    if context:
-        payload["context"] = context
-    if metadata:
-        payload["metadata"] = dict(metadata)
-    if tags:
-        payload["tags"] = list(tags)
-    if entities:
-        payload["entities"] = list(entities)
-    if not payload:
+    clean_context = context if context else None
+    clean_metadata = _normalize_metadata(metadata)
+    clean_tags = list(tags) if tags else None
+    clean_entities = list(entities) if entities else None
+    if clean_context is None and clean_metadata is None and clean_tags is None and clean_entities is None:
         return text
-    payload["text"] = text
-    return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    payload = _FactBudgetPayload(
+        text=text,
+        context=clean_context,
+        metadata=clean_metadata,
+        tags=clean_tags,
+        entities=clean_entities,
+    )
+    return json.dumps(payload.model_dump(exclude_none=True), sort_keys=True, ensure_ascii=False, default=str)
 
 
 @dataclass(frozen=True)
@@ -80,7 +106,7 @@ def select_facts_within_budget(
     max_tokens: int,
     count_tokens: Callable[[str], int],
     context_by_id: Mapping[str, str | None] | None = None,
-    metadata_by_id: Mapping[str, Mapping[str, Any] | None] | None = None,
+    metadata_by_id: Mapping[str, Mapping[str, Any] | str | None] | None = None,
     tags_by_id: Mapping[str, Sequence[str] | None] | None = None,
     entities_by_id: Mapping[str, Sequence[str] | None] | None = None,
 ) -> FactSelection:

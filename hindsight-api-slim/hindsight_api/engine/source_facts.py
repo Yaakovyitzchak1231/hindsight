@@ -40,7 +40,7 @@ def select_source_facts_within_budget(
     max_tokens_per_observation: int,
     count_tokens: Callable[[str], int],
     context_by_id: Mapping[str, str | None] | None = None,
-    metadata_by_id: Mapping[str, Mapping[str, Any] | None] | None = None,
+    metadata_by_id: Mapping[str, Mapping[str, Any] | str | None] | None = None,
     tags_by_id: Mapping[str, Sequence[str] | None] | None = None,
 ) -> SourceFactSelection:
     """Pick the source facts that fit the requested token budget.
